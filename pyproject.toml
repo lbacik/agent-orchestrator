@@ -1,0 +1,31 @@
+[project]
+name = "agent-orchestrator"
+version = "0.1.0"
+description = "Single-host Agent Orchestrator with a web UI"
+authors = [
+    { name = "Łukasz Bacik", email = "mail@luka.sh" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.165.0",
+    "jinja2>=3.1.6",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+agent-orchestrator = "agent_orchestrator:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.17.0",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]
