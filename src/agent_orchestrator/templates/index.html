@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Agent Orchestrator</h1>
+<section class="panel">
+  <div class="panel-header">
+    <h2>Status</h2>
+    <button type="button" hx-get="/status" hx-target="#status" hx-swap="outerHTML">Refresh</button>
+  </div>
+  {% include "partials/status.html" %}
+</section>
+{% endblock %}
