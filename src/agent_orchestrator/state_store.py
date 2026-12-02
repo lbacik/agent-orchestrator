@@ -136,6 +136,12 @@ class WorkerSettings:
     priority: int
     is_new: bool
     last_run_at: datetime | None = None
+    backoff_until: datetime | None = None
+    backoff_failures: int = 0
+    backoff_error: str = ""
+    backoff_exit_code: int | None = None
+    incompatible: bool = False
+    last_start_at: datetime | None = None
 
 
 class StateStore:
@@ -193,6 +199,38 @@ class StateStore:
                     "ALTER TABLE worker_settings ADD COLUMN last_run_at TEXT"
                 )
                 self._connection.commit()
+            for column, ddl in (
+                ("backoff_until", "ALTER TABLE worker_settings ADD COLUMN backoff_until TEXT"),
+                (
+                    "backoff_failures",
+                    "ALTER TABLE worker_settings ADD COLUMN backoff_failures INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "backoff_error",
+                    "ALTER TABLE worker_settings ADD COLUMN backoff_error TEXT NOT NULL DEFAULT ''",
+                ),
+                (
+                    "backoff_exit_code",
+                    "ALTER TABLE worker_settings ADD COLUMN backoff_exit_code INTEGER",
+                ),
+                (
+                    "incompatible",
+                    "ALTER TABLE worker_settings ADD COLUMN incompatible INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "last_start_at",
+                    "ALTER TABLE worker_settings ADD COLUMN last_start_at TEXT",
+                ),
+            ):
+                columns = {
+                    str(row[1])
+                    for row in self._connection.execute(
+                        "PRAGMA table_info(worker_settings)"
+                    ).fetchall()
+                }
+                if column not in columns:
+                    self._connection.execute(ddl)
+                    self._connection.commit()
 
     def _acquire_state_lock(self, state_dir: Path) -> None:
         """Hold an exclusive lock on the state directory, or go read-only."""
@@ -277,12 +315,15 @@ class StateStore:
         """Return the stored settings, or None for an unknown Worker."""
         with self._lock:
             row = self._connection.execute(
-                "SELECT worker_name, engine, selected, priority, is_new, last_run_at"
+                "SELECT worker_name, engine, selected, priority, is_new, last_run_at,"
+                " backoff_until, backoff_failures, backoff_error,"
+                " backoff_exit_code, incompatible, last_start_at"
                 " FROM worker_settings WHERE worker_name = ?",
                 (worker_name,),
             ).fetchone()
         if row is None:
             return None
+        exit_code = row[9]
         return WorkerSettings(
             worker_name=row[0],
             engine=row[1],
@@ -290,6 +331,12 @@ class StateStore:
             priority=int(row[3]),
             is_new=bool(row[4]),
             last_run_at=_parse_last_run_at(row[5]),
+            backoff_until=_parse_last_run_at(row[6]),
+            backoff_failures=int(row[7]) if row[7] is not None else 0,
+            backoff_error=str(row[8]) if row[8] is not None else "",
+            backoff_exit_code=int(exit_code) if exit_code is not None else None,
+            incompatible=bool(row[10]) if row[10] is not None else False,
+            last_start_at=_parse_last_run_at(row[11]),
         )
 
     def get_last_run_at(self, worker_name: str) -> datetime | None:
@@ -311,6 +358,77 @@ class StateStore:
             self._connection.execute(
                 "UPDATE worker_settings SET last_run_at = ? WHERE worker_name = ?",
                 (moment.isoformat(), worker_name),
+            )
+            self._connection.commit()
+
+    def record_start(
+        self, worker_name: str, at: datetime | None = None
+    ) -> None:
+        """Remember that a Worker started at `at` (now by default)."""
+        moment = at if at is not None else self.now()
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        self.ensure_worker(worker_name)
+        with self._lock:
+            self._connection.execute(
+                "UPDATE worker_settings SET last_start_at = ? WHERE worker_name = ?",
+                (moment.isoformat(), worker_name),
+            )
+            self._connection.commit()
+
+    def clear_start(self, worker_name: str) -> None:
+        """Forget when a Worker last started (after its exit was handled)."""
+        self.ensure_worker(worker_name)
+        with self._lock:
+            self._connection.execute(
+                "UPDATE worker_settings SET last_start_at = NULL WHERE worker_name = ?",
+                (worker_name,),
+            )
+            self._connection.commit()
+
+    def set_backoff(
+        self,
+        worker_name: str,
+        retry_at: datetime,
+        failures: int,
+        error: str,
+        exit_code: int | None,
+        incompatible: bool,
+    ) -> None:
+        """Persist a backoff window for a Worker by name."""
+        moment = retry_at
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        self.ensure_worker(worker_name)
+        existing = self.get_worker(worker_name)
+        keep_incompatible = bool(existing is not None and existing.incompatible)
+        flag = incompatible or keep_incompatible
+        with self._lock:
+            self._connection.execute(
+                "UPDATE worker_settings SET backoff_until = ?, backoff_failures = ?,"
+                " backoff_error = ?, backoff_exit_code = ?, incompatible = ?"
+                " WHERE worker_name = ?",
+                (
+                    moment.isoformat(),
+                    int(failures),
+                    error,
+                    exit_code,
+                    1 if flag else 0,
+                    worker_name,
+                ),
+            )
+            self._connection.commit()
+
+    def clear_backoff(self, worker_name: str) -> None:
+        """Clear a Worker's backoff and its `incompatible` mark."""
+        self.ensure_worker(worker_name)
+        with self._lock:
+            self._connection.execute(
+                "UPDATE worker_settings SET backoff_until = NULL,"
+                " backoff_failures = 0, backoff_error = '',"
+                " backoff_exit_code = NULL, incompatible = 0"
+                " WHERE worker_name = ?",
+                (worker_name,),
             )
             self._connection.commit()
 

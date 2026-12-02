@@ -48,6 +48,9 @@ class InvalidSettingError(ValueError):
 QUEUE_REFRESH_SECONDS = 60.0
 QUEUE_STALE_SECONDS = 600.0
 PROBE_REFRESH_SECONDS = 120.0
+BACKOFF_BASE_MINUTES = 5.0
+BACKOFF_MAX_MINUTES = 60.0
+EARLY_EXIT_SECONDS = 120.0
 
 ROTATION_EXPECT_REPO = "orchestrator/rotation"
 
@@ -116,6 +119,10 @@ class WorkerRow:
     queue_complete: bool = field(default=True, compare=False)
     queue_unknown_reason: str | None = field(default=None, compare=False)
     queue_display: str = field(default="", compare=False)
+    backoff_until: datetime | None = field(default=None, compare=False)
+    backoff_error: str = field(default="", compare=False)
+    backoff_exit_code: int | None = field(default=None, compare=False)
+    incompatible: bool = field(default=False, compare=False)
 
 
 class OrchestratorCore:
@@ -152,6 +159,7 @@ class OrchestratorCore:
         self._first_cycle_view: bool = False
         self._last_skip: dict[str, str] = {}
         self._just_started: set[str] = set()
+        self._run_stopped: set[str] = set()
         self._probe_in_flight: _ProbeInFlight | None = None
         self._probe_last_start: dict[str, datetime] = {}
         self._probe_cursor: str | None = None
@@ -179,12 +187,14 @@ class OrchestratorCore:
         for container in self._containers:
             self._store.ensure_worker(container.worker_name, container.engine)
         self._refresh_gate_states()
+        now = self._now()
+        self._handle_worker_starts_and_exits(now)
         self._record_observed()
         self._store.prune_operations()
-        now = self._now()
         for container in self._containers:
             if container.docker_state == "running":
                 self._store.record_running(container.worker_name, now)
+        self._clear_long_runs(now)
         self._refresh_queues(now)
         self._pump_probes(now)
         is_first = self._cycles_completed == 0
@@ -196,6 +206,16 @@ class OrchestratorCore:
             self._run_starts(now)
             self._run_rotations(now)
             self._reclaim_held_slots(now)
+            # Keep the previous snapshot in step with the fresh discovery
+            # inside `_run_starts`/`_run_rotations` (and the held-slot
+            # reclaim), so the next cycle does not mistake a RUN start for
+            # an external start (which would reset its start time).
+            grouped_prev: dict[str, list[DiscoveredContainer]] = {}
+            for container in self._containers:
+                grouped_prev.setdefault(container.worker_name, []).append(container)
+            self._previous = {
+                name: list(items) for name, items in grouped_prev.items()
+            }
         self._rebuild()
         self._cycles_completed += 1
 
@@ -416,6 +436,170 @@ class OrchestratorCore:
         if self._store.read_only:
             raise InvalidSettingError(READ_ONLY_MESSAGE)
 
+    def clear_backoff(self, worker_name: str) -> None:
+        """Clear a Worker's backoff and its `incompatible` mark."""
+        self._require_writable()
+        self._require_known(worker_name)
+        self._store.clear_backoff(worker_name)
+        self._last_skip.pop(worker_name, None)
+        self._log_operator(
+            worker_name=worker_name,
+            action="clear-backoff",
+            reason={},
+            outcome="cleared",
+        )
+        self._rebuild()
+
+    def _backoff_delay_minutes(self, failures: int) -> float:
+        """Return the backoff delay for a consecutive failure count."""
+        delay = BACKOFF_BASE_MINUTES * (2.0 ** (failures - 1)) if failures > 0 else BACKOFF_BASE_MINUTES
+        return min(delay, BACKOFF_MAX_MINUTES)
+
+    def _is_backed_off(self, worker_name: str, now: datetime) -> bool:
+        """Return True while a Worker's backoff window has not expired."""
+        settings = self._store.get_worker(worker_name)
+        if settings is None or settings.backoff_until is None:
+            return False
+        until = settings.backoff_until
+        if until.tzinfo is None:
+            from datetime import timezone as _tz
+            until = until.replace(tzinfo=_tz.utc)
+        current = now
+        if current.tzinfo is None:
+            from datetime import timezone as _tz2
+            current = current.replace(tzinfo=_tz2.utc)
+        return current < until
+
+    def _enter_backoff(
+        self,
+        worker_name: str,
+        error: str,
+        exit_code: int | None,
+        incompatible: bool,
+        now: datetime,
+    ) -> datetime:
+        """Persist backoff with doubling delay; return the retry time."""
+        settings = self._store.get_worker(worker_name)
+        failures = int(settings.backoff_failures) + 1 if settings is not None else 1
+        if failures < 1:
+            failures = 1
+        delay_minutes = self._backoff_delay_minutes(failures)
+        from datetime import timedelta as _td
+        retry_at = now + _td(minutes=delay_minutes)
+        self._store.set_backoff(
+            worker_name, retry_at, failures, error, exit_code, incompatible
+        )
+        return retry_at
+
+    def _handle_worker_starts_and_exits(self, now: datetime) -> None:
+        """Record starts and back off Workers that exit within 2 minutes."""
+        previous = self._previous
+        current: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            current.setdefault(container.worker_name, []).append(container)
+        if previous is not None:
+            for worker_name in sorted(set(current) | set(previous)):
+                before = previous.get(worker_name, [])
+                after = current.get(worker_name, [])
+                if len(before) == 1 and len(after) == 1:
+                    if (
+                        before[0].docker_state == "stopped"
+                        and after[0].docker_state == "running"
+                    ):
+                        self._store.record_start(worker_name, now)
+        run_manages = self._store.is_run_enabled() and not self._store.read_only
+        for worker_name in sorted(current):
+            matches = current[worker_name]
+            if len(matches) != 1:
+                continue
+            stopped = matches[0]
+            if stopped.docker_state != "stopped":
+                continue
+            if not run_manages:
+                continue
+            if worker_name in self._run_stopped:
+                self._run_stopped.discard(worker_name)
+                self._store.clear_start(worker_name)
+                continue
+            settings = self._store.get_worker(worker_name)
+            started_at = settings.last_start_at if settings is not None else None
+            if started_at is None:
+                continue
+            start_moment = started_at
+            if start_moment.tzinfo is None:
+                from datetime import timezone as _tz
+                start_moment = start_moment.replace(tzinfo=_tz.utc)
+            current_moment = now
+            if current_moment.tzinfo is None:
+                from datetime import timezone as _tz2
+                current_moment = current_moment.replace(tzinfo=_tz2.utc)
+            elapsed = (current_moment - start_moment).total_seconds()
+            if elapsed < 0:
+                continue
+            if elapsed >= EARLY_EXIT_SECONDS:
+                continue
+            code = stopped.exit_code
+            message = stopped.exit_error
+            if message is None or not message:
+                message = (
+                    f"Worker {worker_name} exited"
+                    f" within 2 minutes of start"
+                    f" (container {stopped.container_id})."
+                )
+            retry_at = self._enter_backoff(worker_name, message, code, False, now)
+            self._log_run(
+                worker_name=worker_name,
+                action="exit",
+                reason={
+                    "container_id": stopped.container_id,
+                    "error": message,
+                    "exit_code": code,
+                    "run_seconds": int(elapsed),
+                    "retry_at": retry_at.isoformat(),
+                },
+                outcome="failed",
+            )
+            self._store.clear_start(worker_name)
+
+    def _clear_long_runs(self, now: datetime) -> None:
+        """Clear backoff for Workers running longer than 2 minutes."""
+        for container in self._containers:
+            if container.docker_state != "running":
+                continue
+            settings = self._store.get_worker(container.worker_name)
+            if settings is None:
+                continue
+            has_backoff = (
+                settings.backoff_until is not None
+                or settings.backoff_failures > 0
+                or settings.incompatible
+            )
+            if not has_backoff:
+                continue
+            started_at = settings.last_start_at
+            if started_at is None:
+                continue
+            start_moment = started_at
+            if start_moment.tzinfo is None:
+                from datetime import timezone as _tz
+                start_moment = start_moment.replace(tzinfo=_tz.utc)
+            current_moment = now
+            if current_moment.tzinfo is None:
+                from datetime import timezone as _tz2
+                current_moment = current_moment.replace(tzinfo=_tz2.utc)
+            elapsed = (current_moment - start_moment).total_seconds()
+            if elapsed > EARLY_EXIT_SECONDS:
+                self._store.clear_backoff(container.worker_name)
+                self._last_skip.pop(container.worker_name, None)
+                self._log_run(
+                    worker_name=container.worker_name,
+                    action="backoff",
+                    reason={
+                        "container_id": container.container_id,
+                        "run_seconds": int(elapsed),
+                    },
+                    outcome="cleared",
+                )
 
     def _log_operator(
         self, *, worker_name: str, action: str, reason: dict[str, Any], outcome: str
@@ -622,6 +806,24 @@ class OrchestratorCore:
                     worker_name, "needs-attention", {"reason": attention}
                 )
                 continue
+            if self._is_backed_off(worker_name, now):
+                settings = self._store.get_worker(worker_name)
+                assert settings is not None
+                retry = (
+                    settings.backoff_until.isoformat()
+                    if settings.backoff_until is not None
+                    else ""
+                )
+                self._log_skip(
+                    worker_name,
+                    "backoff",
+                    {
+                        "retry_at": retry,
+                        "error": settings.backoff_error,
+                        "exit_code": settings.backoff_exit_code,
+                    },
+                )
+                continue
             uncovered_set = uncovered.get(worker_name)
             if uncovered_set is None:
                 code = self._queue_skip_code(worker_name, container, now)
@@ -681,9 +883,32 @@ class OrchestratorCore:
             _settings = self._store.get_worker(worker_name)
             assert _settings is not None
             _priority = _settings.priority
+            if self._is_backed_off(worker_name, now):
+                settings = self._store.get_worker(worker_name)
+                assert settings is not None
+                retry = (
+                    settings.backoff_until.isoformat()
+                    if settings.backoff_until is not None
+                    else ""
+                )
+                self._log_skip(
+                    worker_name,
+                    "backoff",
+                    {
+                        "retry_at": retry,
+                        "error": settings.backoff_error,
+                        "exit_code": settings.backoff_exit_code,
+                    },
+                )
+                continue
             try:
                 self._host.start(container.container_id)
             except HostError as exc:
+                message = str(exc) if str(exc) else exc.outcome
+                start_exit_code: int | None = getattr(exc, "exit_code", None)
+                retry_at = self._enter_backoff(
+                    worker_name, message, start_exit_code, False, now
+                )
                 self._log_run(
                     worker_name=worker_name,
                     action="start",
@@ -692,7 +917,9 @@ class OrchestratorCore:
                         "queue": queue_count,
                         "priority": _priority,
                         "container_id": container.container_id,
-                        "error": exc.outcome,
+                        "error": message,
+                        "exit_code": start_exit_code,
+                        "retry_at": retry_at.isoformat(),
                     },
                     outcome="failed",
                 )
@@ -724,6 +951,81 @@ class OrchestratorCore:
                 1 for item in self._containers if item.docker_state == "running"
             )
             if confirmed:
+                self._store.record_start(worker_name, now)
+                negotiate = getattr(self._host, "negotiate", None)
+                if callable(negotiate):
+                    try:
+                        negotiate(container.container_id)
+                    except HostError as exc:
+                        message = str(exc) if str(exc) else exc.outcome
+                        negotiate_exit_code: int | None = getattr(
+                            exc, "exit_code", None
+                        )
+                        incompatible = exc.outcome == "incompatible"
+                        retry_at = self._enter_backoff(
+                            worker_name,
+                            message,
+                            negotiate_exit_code,
+                            incompatible,
+                            now,
+                        )
+                        if incompatible:
+                            self._log_run(
+                                worker_name=worker_name,
+                                action="incompatible",
+                                reason={
+                                    "uncovered": uncovered_count,
+                                    "queue": queue_count,
+                                    "priority": _priority,
+                                    "container_id": container.container_id,
+                                    "error": message,
+                                    "exit_code": negotiate_exit_code,
+                                    "retry_at": retry_at.isoformat(),
+                                },
+                                outcome="failed",
+                            )
+                        else:
+                            self._log_run(
+                                worker_name=worker_name,
+                                action="start",
+                                reason={
+                                    "uncovered": uncovered_count,
+                                    "queue": queue_count,
+                                    "priority": _priority,
+                                    "container_id": container.container_id,
+                                    "error": message,
+                                    "exit_code": negotiate_exit_code,
+                                    "retry_at": retry_at.isoformat(),
+                                },
+                                outcome="failed",
+                            )
+                        try:
+                            self._host.stop(container.container_id)
+                        except Exception:
+                            pass
+                        else:
+                            self._run_stopped.add(worker_name)
+                        try:
+                            refreshed_stop = list(self._host.discover())
+                        except HostError as exc2:
+                            self._discovery_error = exc2.outcome
+                            self._log_docker_unreadable(exc2.outcome)
+                            return
+                        self._discovery_error = None
+                        self._containers = refreshed_stop
+                        for item in self._containers:
+                            self._store.ensure_worker(item.worker_name, item.engine)
+                        regrouped: dict[str, list[DiscoveredContainer]] = {}
+                        for item in self._containers:
+                            regrouped.setdefault(item.worker_name, []).append(item)
+                        grouped = regrouped
+                        present = set(grouped)
+                        free = limit - sum(
+                            1
+                            for item in self._containers
+                            if item.docker_state == "running"
+                        )
+                        continue
                 self._last_skip.pop(worker_name, None)
                 self._just_started.add(worker_name)
                 self._log_run(
@@ -738,6 +1040,11 @@ class OrchestratorCore:
                     outcome="started",
                 )
             else:
+                message = (
+                    f"Docker start of {worker_name}"
+                    f" (container {container.container_id}) was not confirmed running."
+                )
+                retry_at = self._enter_backoff(worker_name, message, None, False, now)
                 self._log_run(
                     worker_name=worker_name,
                     action="start",
@@ -746,6 +1053,9 @@ class OrchestratorCore:
                         "queue": queue_count,
                         "priority": _priority,
                         "container_id": container.container_id,
+                        "error": message,
+                        "exit_code": None,
+                        "retry_at": retry_at.isoformat(),
                     },
                     outcome="failed",
                 )
@@ -2087,6 +2397,10 @@ class OrchestratorCore:
                 queue_complete=queue_complete,
                 queue_unknown_reason=queue_reason,
                 queue_display=queue_display,
+                backoff_until=settings.backoff_until,
+                backoff_error=settings.backoff_error,
+                backoff_exit_code=settings.backoff_exit_code,
+                incompatible=settings.incompatible,
             )
             if settings.selected:
                 selected_rows.append(row)
@@ -2221,6 +2535,28 @@ class OrchestratorCore:
                     "Keeps running while RUN manages it within the Running limit.",
                 )
             return None
+        if self._is_backed_off(worker_name, now):
+            assert settings.backoff_until is not None
+            retry = settings.backoff_until.isoformat()
+            code_text = (
+                str(settings.backoff_exit_code)
+                if settings.backoff_exit_code is not None
+                else "unknown"
+            )
+            error = settings.backoff_error or "worker failed"
+            if settings.incompatible:
+                return (
+                    "Backoff (incompatible)",
+                    f"Skipped (backoff): incompatible worker failed ({error};"
+                    f" exit {code_text}); retry after {retry}.",
+                    f"Retries after {retry}; Clear backoff to retry now.",
+                )
+            return (
+                "Backoff",
+                f"Skipped (backoff): {error} (exit {code_text});"
+                f" retry after {retry}.",
+                f"Retries after {retry}; Clear backoff to retry now.",
+            )
         uncovered_set = uncovered.get(worker_name)
         if uncovered_set is None:
             code = self._queue_skip_code(worker_name, container, now)

@@ -49,6 +49,8 @@ class DiscoveredContainer:
     engine: str
     docker_state: DockerState
     capabilities: tuple[str, ...] = ("queue",)
+    exit_code: int | None = None
+    exit_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,9 +89,12 @@ class WorkerStatus:
 class HostError(Exception):
     """A domain outcome for a Host failure, never a leaked client exception."""
 
-    def __init__(self, outcome: str, message: str) -> None:
+    def __init__(
+        self, outcome: str, message: str, exit_code: int | None = None
+    ) -> None:
         super().__init__(message)
         self.outcome = outcome
+        self.exit_code = exit_code
 
 
 class DockerUnreadableError(HostError):
@@ -132,6 +137,16 @@ class Host(Protocol):
 
         Runs one Docker `stop` at a time on the host. Raises HostError
         with a domain outcome when the container cannot be stopped.
+        """
+        ...
+
+    def negotiate(self, container_id: str) -> None:
+        """Check the contract negotiation of one running container.
+
+        Runs after a `start` is confirmed running. Raises HostError
+        with the ``incompatible`` outcome when the Worker's contract
+        negotiation fails. Raises HostError with another outcome when
+        the check itself cannot run.
         """
         ...
 

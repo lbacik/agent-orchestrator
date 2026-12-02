@@ -114,6 +114,8 @@ def format_entry_text(entry: OperationEntry) -> str:
                 f" from {_format_bool(reason.get('old'))}"
                 f" to {_format_bool(reason.get('new'))} ({entry.outcome})"
             )
+        if entry.action == "clear-backoff":
+            return f"{when} operator cleared backoff of {worker} ({entry.outcome})"
         return (
             f"{when} operator {entry.action} of {worker}"
             f" {reason} ({entry.outcome})"
@@ -162,10 +164,42 @@ def format_entry_text(entry: OperationEntry) -> str:
         if entry.action == "start":
             uncovered = reason.get("uncovered", "?")
             queue = reason.get("queue", "?")
+            if entry.outcome == "failed":
+                error = reason.get("error", "?")
+                code = reason.get("exit_code", "?")
+                return (
+                    f"{when} run failed to start Worker {worker}"
+                    f" with {uncovered} uncovered items"
+                    f" (queue {queue}): {error} (exit {code}) ({entry.outcome})"
+                )
             return (
                 f"{when} run started Worker {worker}"
                 f" with {uncovered} uncovered items"
                 f" (queue {queue}) ({entry.outcome})"
+            )
+        if entry.action == "incompatible":
+            error = reason.get("error", "?")
+            code = reason.get("exit_code", "?")
+            return (
+                f"{when} run found Worker {worker} incompatible:"
+                f" {error} (exit {code}) ({entry.outcome})"
+            )
+        if entry.action == "exit":
+            error = reason.get("error", "?")
+            code = reason.get("exit_code", "?")
+            return (
+                f"{when} run Worker {worker} exited early:"
+                f" {error} (exit {code}) ({entry.outcome})"
+            )
+        if entry.action == "backoff":
+            if entry.outcome == "cleared":
+                return (
+                    f"{when} run cleared backoff of Worker {worker}"
+                    f" after a long run ({entry.outcome})"
+                )
+            return (
+                f"{when} run backed off Worker {worker}"
+                f" {reason} ({entry.outcome})"
             )
         if entry.action == "skip":
             code = str(reason.get("code", "skipped"))
