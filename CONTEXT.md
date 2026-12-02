@@ -55,3 +55,15 @@ _Avoid_: eviction, displacement
 **Hold**:
 A Worker's Intake closed by anyone other than RUN. RUN neither starts nor resumes a held Worker.
 _Avoid_: paused (a contract instance state), disabled
+
+**RUN**:
+The operator's persisted switch under which the Orchestrator manages the selected Workers within the Running limit. With RUN off (STOP) the Orchestrator only observes and logs.
+_Avoid_: autopilot, pause (a contract instance state), stop (a contract command)
+
+**Operation**:
+One action RUN takes on one Worker (a start, a Drain followed by `docker stop`, a resume, or a Probe) together with the reason it was chosen and how it ended.
+_Avoid_: job, task (tracker work done by a Worker)
+
+**Operation log**:
+The persisted record of Operations, of RUN's skip decisions, of the operator's changes, and of changes observed on the host that RUN did not make.
+_Avoid_: audit log, event log, history
