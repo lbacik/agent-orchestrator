@@ -167,8 +167,10 @@ def test_queue_unknown_and_stale_are_not_started() -> None:
     assert_run_safety(core, host)
 
     # Stale: a stopped Worker whose reading ages past 10 minutes is skipped.
+    # Hold Probes so the stale reading is not refreshed before RUN decides.
     stale_host = FakeHost([running("late")])
     stale_host.set_queue_items("late", [QueueItem("org/repo", 9)])
+    stale_host.hold_probes = True
     stale_core, _stale_store, stale_current = make_core(stale_host, utc())
     stale_core.set_selected("late", True)
     stale_core.cycle()
