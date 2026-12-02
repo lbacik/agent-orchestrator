@@ -16,6 +16,7 @@ from agent_orchestrator.allocation import (
 from agent_orchestrator.host import (
     ORCH_REQUEST_PREFIX,
     REQUEST_ID_PATTERN,
+    AttemptSummary,
     DiscoveredContainer,
     Host,
     HostError,
@@ -163,6 +164,10 @@ class OrchestratorCore:
         self._probe_last_start: dict[str, datetime] = {}
         self._probe_cursor: str | None = None
         self._drains: dict[str, _Drain] = {}
+        self._holds: dict[str, bool] = {}
+        self._hold_reasons: dict[str, str] = {}
+        self._needs_attention: dict[str, str] = {}
+        self._previous_holds: set[str] | None = None
 
     def cycle(self) -> None:
         """Run one discovery round and refresh the Worker-rows view.
@@ -181,6 +186,7 @@ class OrchestratorCore:
         self._containers = containers
         for container in self._containers:
             self._store.ensure_worker(container.worker_name, container.engine)
+        self._refresh_gate_states()
         now = self._now()
         self._handle_worker_starts_and_exits(now)
         self._record_observed()
@@ -199,10 +205,11 @@ class OrchestratorCore:
         if run_on and not read_only and not is_first:
             self._run_starts(now)
             self._run_rotations(now)
+            self._reclaim_held_slots(now)
             # Keep the previous snapshot in step with the fresh discovery
-            # inside `_run_starts`/`_run_rotations`, so the next cycle does
-            # not mistake a RUN start for an external start (which would
-            # reset its start time).
+            # inside `_run_starts`/`_run_rotations` (and the held-slot
+            # reclaim), so the next cycle does not mistake a RUN start for
+            # an external start (which would reset its start time).
             grouped_prev: dict[str, list[DiscoveredContainer]] = {}
             for container in self._containers:
                 grouped_prev.setdefault(container.worker_name, []).append(container)
@@ -786,6 +793,19 @@ class OrchestratorCore:
             container = matches[0]
             if container.docker_state != "stopped":
                 continue
+            if self._is_hold(worker_name):
+                self._log_skip(
+                    worker_name,
+                    "hold",
+                    {"reason": self._hold_reasons.get(worker_name, "external-stop")},
+                )
+                continue
+            attention = self._attention_reason(worker_name)
+            if attention is not None:
+                self._log_skip(
+                    worker_name, "needs-attention", {"reason": attention}
+                )
+                continue
             if self._is_backed_off(worker_name, now):
                 settings = self._store.get_worker(worker_name)
                 assert settings is not None
@@ -828,6 +848,19 @@ class OrchestratorCore:
                 continue
             candidates.append(worker_name)
         for worker_name in candidates:
+            if self._is_hold(worker_name):
+                self._log_skip(
+                    worker_name,
+                    "hold",
+                    {"reason": self._hold_reasons.get(worker_name, "external-stop")},
+                )
+                continue
+            attention_cand = self._attention_reason(worker_name)
+            if attention_cand is not None:
+                self._log_skip(
+                    worker_name, "needs-attention", {"reason": attention_cand}
+                )
+                continue
             if free <= 0:
                 uncovered_set = uncovered.get(worker_name)
                 count = len(uncovered_set) if uncovered_set is not None else 0
@@ -1200,6 +1233,13 @@ class OrchestratorCore:
             or not successor_settings.selected
         ):
             return "superseded"
+        if self._is_hold(drain.victim) or self._is_hold(drain.successor):
+            return "superseded"
+        if (
+            self._attention_reason(drain.victim) is not None
+            or self._attention_reason(drain.successor) is not None
+        ):
+            return "superseded"
         read_status = getattr(self._host, "read_status", None)
         if read_status is None:
             return "waiting"
@@ -1227,6 +1267,273 @@ class OrchestratorCore:
             if kind in ("stop", "resume"):
                 return command
         return None
+
+    def _read_gate_status(
+        self, container: DiscoveredContainer
+    ) -> WorkerStatus | None:
+        """Return the status snapshot for gate checks, or None when unknown."""
+        read_status = getattr(self._host, "read_status", None)
+        if read_status is None:
+            return None
+        try:
+            return read_status(container.container_id)  # type: ignore[no-any-return]
+        except Exception:
+            return None
+
+    def _read_offline_attempts(
+        self, container: DiscoveredContainer
+    ) -> tuple[AttemptSummary, ...] | None:
+        """Return the Offline Read `attempts list`, or None when unknown."""
+        for attr in ("read_attempts_offline", "read_attempts", "list_attempts"):
+            reader = getattr(self._host, attr, None)
+            if reader is None:
+                continue
+            try:
+                result = reader(container.container_id)
+            except Exception:
+                return None
+            if result is None:
+                return None
+            try:
+                return tuple(result)
+            except TypeError:
+                return None
+        return None
+
+    def _hold_reason_for_status(self, status: WorkerStatus) -> str | None:
+        """Return the Hold reason for a closed Intake, or None when not held."""
+        if status.intake != "closed":
+            return None
+        has_stop = False
+        for command in status.recent_commands:
+            kind = getattr(command, "kind", None)
+            if kind is None and isinstance(command, dict):
+                kind = command.get("kind")
+            if kind == "stop":
+                has_stop = True
+                break
+        if not has_stop:
+            return "closed-no-stop"
+        newest = self._newest_stop_resume(status)
+        if newest is None:
+            return "closed-no-stop"
+        request_id = getattr(newest, "request_id", None)
+        if request_id is None and isinstance(newest, dict):
+            request_id = newest.get("request_id")
+        if isinstance(request_id, str) and request_id.startswith(
+            ORCH_REQUEST_PREFIX
+        ):
+            return None
+        return "external-stop"
+
+    def _needs_attention_reason(
+        self,
+        worker_name: str,
+        container: DiscoveredContainer,
+        status: WorkerStatus | None,
+    ) -> str | None:
+        """Return why a Worker needs attention, or None when it does not."""
+        if status is not None:
+            if status.instance_state == "recovering":
+                return "recovering"
+            if bool(getattr(status, "has_retained_attempt", False)):
+                return "retained-attempt"
+        else:
+            # Without a status snapshot only the offline list can tell.
+            status_instance = ""
+            _ = status_instance
+        if container.docker_state == "stopped":
+            offline = self._read_offline_attempts(container)
+            if offline is not None:
+                for entry in offline:
+                    attention = bool(
+                        getattr(entry, "attention_required", False)
+                    )
+                    if attention:
+                        return "retained-attempt"
+                for entry in offline:
+                    finished = getattr(entry, "finished", True)
+                    if not finished:
+                        return "unfinished-attempt"
+        else:
+            # A running Worker with a retained offline flag still needs
+            # attention even though the offline list is for stopped Workers.
+            if status is None:
+                return None
+        # A running Worker whose offline list shows attention still counts,
+        # but the offline read is only defined for stopped containers.
+        if status is not None and container.docker_state == "running":
+            offline_running = self._read_offline_attempts(container)
+            if offline_running is not None:
+                for entry in offline_running:
+                    if bool(getattr(entry, "attention_required", False)):
+                        return "retained-attempt"
+        _ = worker_name
+        return None
+
+    def _refresh_gate_states(self) -> None:
+        """Refresh Hold and needs-attention maps from fresh discovery."""
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        holds: dict[str, bool] = {}
+        hold_reasons: dict[str, str] = {}
+        needs: dict[str, str] = {}
+        for worker_name, matches in grouped.items():
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            status = self._read_gate_status(container)
+            if status is None:
+                continue
+            hold_reason = self._hold_reason_for_status(status)
+            if hold_reason is not None:
+                holds[worker_name] = True
+                hold_reasons[worker_name] = hold_reason
+            attention = self._needs_attention_reason(
+                worker_name, container, status
+            )
+            if attention is not None:
+                needs[worker_name] = attention
+        # Stopped singletons without a status snapshot can still need
+        # attention through the Offline Read alone.
+        for worker_name, matches in grouped.items():
+            if len(matches) != 1 or worker_name in needs:
+                continue
+            container = matches[0]
+            if container.docker_state != "stopped":
+                continue
+            read_status = getattr(self._host, "read_status", None)
+            if read_status is not None:
+                continue
+            offline = self._read_offline_attempts(container)
+            if offline is None:
+                continue
+            for entry in offline:
+                if bool(getattr(entry, "attention_required", False)):
+                    needs[worker_name] = "retained-attempt"
+                    break
+            else:
+                for entry in offline:
+                    if not bool(getattr(entry, "finished", True)):
+                        needs[worker_name] = "unfinished-attempt"
+                        break
+        self._holds = holds
+        self._hold_reasons = hold_reasons
+        self._needs_attention = needs
+
+    def _is_hold(self, worker_name: str) -> bool:
+        """Return True when the Worker is a Hold."""
+        return bool(self._holds.get(worker_name, False))
+
+    def _attention_reason(self, worker_name: str) -> str | None:
+        """Return the needs-attention reason, if any."""
+        return self._needs_attention.get(worker_name)
+
+    def _reclaim_held_slots(self, now: datetime) -> None:
+        """Docker-stop one held paused running Worker when its slot is needed.
+
+        No new contract `stop` is sent: the Intake is already closed. The
+        container stop frees a slot for a waiting successor with Uncovered
+        Demand. At most one reclaim runs per cycle to keep Docker ops
+        serialized.
+        """
+        _ = now
+        limit = self._store.get_running_limit()
+        running_now = sum(
+            1 for item in self._containers if item.docker_state == "running"
+        )
+        if running_now - limit < 0 and running_now < limit:
+            free = limit - running_now
+        else:
+            free = limit - running_now
+        if free > 0:
+            return
+        grouped, ranked_names, uncovered = self._ranking_snapshot(now)
+        waiting = False
+        for successor in ranked_names:
+            if successor in self._holds or successor in self._needs_attention:
+                continue
+            matches = grouped.get(successor, [])
+            if len(matches) != 1:
+                continue
+            if matches[0].docker_state != "stopped":
+                continue
+            need = uncovered.get(successor)
+            if need is None or len(need) == 0:
+                continue
+            settings = self._store.get_worker(successor)
+            if settings is None or not settings.selected:
+                continue
+            waiting = True
+            break
+        over_limit = running_now > limit
+        if not waiting and not over_limit:
+            return
+        candidates: list[tuple[int, str, DiscoveredContainer]] = []
+        for worker_name, matches in grouped.items():
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "running":
+                continue
+            if not self._is_hold(worker_name):
+                continue
+            if worker_name in self._needs_attention:
+                continue
+            settings = self._store.get_worker(worker_name)
+            if settings is None or not settings.selected:
+                continue
+            status = self._read_gate_status(container)
+            if status is None:
+                continue
+            if status.instance_state != "paused":
+                continue
+            if status.has_attempt:
+                continue
+            if bool(getattr(status, "has_retained_attempt", False)):
+                continue
+            candidates.append(
+                (settings.priority, worker_name, container)
+            )
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        _, victim_name, victim = candidates[0]
+        try:
+            self._host.stop(victim.container_id)
+        except HostError as exc:
+            self._log_run(
+                worker_name=victim_name,
+                action="docker-stop",
+                reason={
+                    "container_id": victim.container_id,
+                    "hold": True,
+                    "error": exc.outcome,
+                },
+                outcome="failed",
+            )
+            return
+        try:
+            fresh = list(self._host.discover())
+        except HostError as exc:
+            self._discovery_error = exc.outcome
+            self._log_docker_unreadable(exc.outcome)
+            return
+        self._discovery_error = None
+        self._containers = fresh
+        for item in self._containers:
+            self._store.ensure_worker(item.worker_name, item.engine)
+            if item.docker_state == "running":
+                self._store.record_running(item.worker_name, self._now())
+        self._refresh_gate_states()
+        self._log_run(
+            worker_name=victim_name,
+            action="docker-stop",
+            reason={"container_id": victim.container_id, "hold": True},
+            outcome="stopped",
+        )
+        self._rebuild()
 
     def _finish_rotation(self, drain: _Drain) -> None:
         """Docker-stop the victim, then start (and maybe resume) the successor."""
@@ -1325,6 +1632,19 @@ class OrchestratorCore:
             for item in items
         }
         _ = current
+        # Safety: never start or resume a Hold or needs-attention successor.
+        if self._is_hold(drain.successor) or (
+            self._attention_reason(drain.successor) is not None
+        ):
+            self._log_rotation(
+                operation_id=drain.operation_id,
+                worker_name=drain.successor,
+                action="drain",
+                reason={"victim": drain.victim, "successor": drain.successor},
+                outcome="superseded",
+            )
+            self._drains.pop(drain.successor, None)
+            return
         try:
             self._host.start(successor.container_id)
         except HostError as exc:
@@ -1396,6 +1716,8 @@ class OrchestratorCore:
                 should_resume = (
                     isinstance(request_id, str)
                     and request_id.startswith(ORCH_REQUEST_PREFIX)
+                    and not self._is_hold(drain.successor)
+                    and self._attention_reason(drain.successor) is None
                 )
             except Exception:
                 should_resume = False
@@ -1456,6 +1778,19 @@ class OrchestratorCore:
             container = matches[0]
             if container.docker_state != "stopped":
                 continue
+            if self._is_hold(successor):
+                self._log_skip(
+                    successor,
+                    "hold",
+                    {"reason": self._hold_reasons.get(successor, "external-stop")},
+                )
+                continue
+            successor_attention = self._attention_reason(successor)
+            if successor_attention is not None:
+                self._log_skip(
+                    successor, "needs-attention", {"reason": successor_attention}
+                )
+                continue
             need = uncovered.get(successor)
             if need is None or len(need) == 0:
                 continue
@@ -1463,6 +1798,10 @@ class OrchestratorCore:
             candidates: list[tuple[int, str, DiscoveredContainer]] = []
             for victim_name in ranked_names:
                 if victim_name in self._drains or victim_name in drained_victims:
+                    continue
+                if self._is_hold(victim_name):
+                    continue
+                if self._attention_reason(victim_name) is not None:
                     continue
                 victim_matches = grouped.get(victim_name, [])
                 if len(victim_matches) != 1:
@@ -1538,7 +1877,9 @@ class OrchestratorCore:
             current.setdefault(container.worker_name, []).append(container)
         previous = self._previous
         self._previous = {name: list(items) for name, items in current.items()}
+        current_holds_init = {name for name, held in self._holds.items() if held}
         if previous is None:
+            self._previous_holds = set(current_holds_init)
             return
         operation_id = uuid.uuid4().hex
         pending: list[tuple[str, str, dict[str, Any]]] = []
@@ -1606,6 +1947,14 @@ class OrchestratorCore:
                         {"container_ids": sorted(item.container_id for item in after)},
                     )
                 )
+        current_holds = {name for name, held in self._holds.items() if held}
+        if self._previous_holds is None:
+            self._previous_holds = set(current_holds)
+        else:
+            for worker_name in sorted(current_holds - self._previous_holds):
+                hold_reason = self._hold_reasons.get(worker_name, "external-stop")
+                pending.append((worker_name, "hold", {"reason": hold_reason}))
+            self._previous_holds = set(current_holds)
         for worker_name, action, reason in pending:
             self._log_observed(operation_id, worker_name, action, reason)
 
@@ -1792,6 +2141,10 @@ class OrchestratorCore:
                 continue
             container = matches[0]
             if container.docker_state != "stopped":
+                continue
+            if self._is_hold(worker_name):
+                continue
+            if self._attention_reason(worker_name) is not None:
                 continue
             candidates.append(worker_name)
             containers_by_worker[worker_name] = container
@@ -2099,6 +2452,38 @@ class OrchestratorCore:
         settings = self._store.get_worker(worker_name)
         if settings is None or not settings.selected or settings.is_new:
             return None
+        attention = self._attention_reason(worker_name)
+        if attention is not None:
+            if attention == "recovering":
+                return (
+                    "Needs attention",
+                    "Recovering; the engine is recovering and RUN takes no action.",
+                    "Left alone until recovery finishes; a running Worker still occupies a slot.",
+                )
+            if attention == "retained-attempt":
+                return (
+                    "Needs attention",
+                    "Holds a Retained Attempt; an operator must clear it and RUN takes no action.",
+                    "Left alone until the Retained Attempt is cleared; a running Worker still occupies a slot.",
+                )
+            return (
+                "Needs attention",
+                "Stopped with an unfinished Attempt (Offline Read); RUN takes no action.",
+                "Left alone until the unfinished Attempt is finished or cleared.",
+            )
+        if self._is_hold(worker_name):
+            reason = self._hold_reasons.get(worker_name, "external-stop")
+            if container.docker_state == "running":
+                return (
+                    "Hold",
+                    f"Intake closed by someone other than RUN ({reason}); RUN never starts or resumes it.",
+                    "Stays held; a paused held Worker is Docker-stopped only to free a needed slot.",
+                )
+            return (
+                "Hold",
+                f"Intake closed by someone other than RUN ({reason}); RUN never starts or resumes it.",
+                "Stays held until the Intake is resumed outside RUN.",
+            )
         if not self._store.is_run_enabled():
             return None
         if self._store.read_only:
