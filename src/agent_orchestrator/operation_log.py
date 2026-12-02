@@ -172,6 +172,25 @@ def format_entry_text(entry: OperationEntry) -> str:
             return f"{when} run skipped Worker {worker}: {code} ({entry.outcome})"
         if entry.action == "docker-unreadable":
             return f"{when} run could not read Docker state: docker-unreadable ({entry.outcome})"
+        if entry.action == "drain":
+            successor = reason.get("successor", "?")
+            request_id = reason.get("request_id", "?")
+            return (
+                f"{when} run drained Worker {worker}"
+                f" for {successor} (request {request_id}) ({entry.outcome})"
+            )
+        if entry.action == "docker-stop":
+            container_id = reason.get("container_id", "?")
+            return (
+                f"{when} run Docker-stopped Worker {worker}"
+                f" (container {container_id}) ({entry.outcome})"
+            )
+        if entry.action == "resume":
+            container_id = reason.get("container_id", "?")
+            return (
+                f"{when} run resumed Worker {worker}"
+                f" (container {container_id}) ({entry.outcome})"
+            )
         return (
             f"{when} run {entry.action} of {worker}"
             f" {reason} ({entry.outcome})"

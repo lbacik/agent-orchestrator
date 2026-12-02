@@ -13,6 +13,7 @@
     </label>
     <div class="stat"><span class="muted">Running</span> <strong>Running {{ running_count }} / {{ running_limit }}</strong>{% if running_unselected_count %} <span class="muted small">({{ running_unselected_count }} not selected)</span>{% endif %}</div>
     <div class="stat"><span class="muted">Demand</span> <strong>Demand {{ demand_display }}</strong></div>
+    {% if drains %}<div class="stat drains"><span class="muted">Drains</span> <strong>Drains in progress: {{ drains | length }}</strong>{% for drain in drains %}<span class="small"> Draining {{ drain.victim }} for {{ drain.successor }} since {{ drain.started_at }}</span>{% endfor %}</div>{% endif %}
   </section>
   {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
   {% if rows %}
