@@ -53,22 +53,24 @@ button {
   cursor: pointer;
 }
 
-#status .status-source {
+#workers table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 1rem;
+}
+
+#workers th,
+#workers td {
+  text-align: left;
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+#workers th {
   color: var(--muted);
-  font-size: 0.85rem;
+  font-weight: 600;
 }
 
-#status dl {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 0.25rem 1.5rem;
-  margin: 0;
-}
-
-#status dt {
+#workers p {
   color: var(--muted);
-}
-
-#status dd {
-  margin: 0;
 }

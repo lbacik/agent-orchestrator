@@ -3,9 +3,9 @@
 <h1>Agent Orchestrator</h1>
 <section class="panel">
   <div class="panel-header">
-    <h2>Status</h2>
-    <button type="button" hx-get="/status" hx-target="#status" hx-swap="outerHTML">Refresh</button>
+    <h2>Inventory</h2>
+    <button type="button" hx-get="/workers" hx-target="#workers" hx-swap="outerHTML">Refresh</button>
   </div>
-  {% include "partials/status.html" %}
+  {% include "partials/workers.html" %}
 </section>
 {% endblock %}

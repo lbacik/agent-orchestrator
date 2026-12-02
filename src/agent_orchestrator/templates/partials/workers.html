@@ -1,0 +1,24 @@
+<div id="workers" hx-get="/workers" hx-trigger="every 2s" hx-swap="outerHTML">
+  {% if rows %}
+  <table>
+    <thead>
+      <tr>
+        <th>Worker name</th>
+        <th>Engine</th>
+        <th>Docker state</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.worker_name }}</td>
+        <td>{{ row.engine }}</td>
+        <td>{{ row.docker_state }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No Workers found.</p>
+  {% endif %}
+</div>
