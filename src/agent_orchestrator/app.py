@@ -224,6 +224,7 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             "running_limit": reconciled.running_limit,
             "running_count": reconciled.running_count,
             "running_unselected_count": reconciled.running_unselected_count,
+            "demand_display": reconciled.demand_display,
             "read_only": reconciled.read_only,
             "is_volume_mounted": reconciled.is_volume_mounted,
             "operation_groups": groups,

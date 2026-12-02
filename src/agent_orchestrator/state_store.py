@@ -110,6 +110,22 @@ def _entry_from_row(row: object) -> OperationEntry:
     )
 
 
+def _parse_last_run_at(raw: object) -> datetime | None:
+    """Parse the stored last run time, if any, as UTC."""
+    if raw is None:
+        return None
+    text_value = str(raw)
+    if not text_value:
+        return None
+    try:
+        moment = datetime.fromisoformat(text_value)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
 @dataclass(frozen=True)
 class WorkerSettings:
     """Persisted operator settings of one Worker, kept by Worker name."""
@@ -119,6 +135,7 @@ class WorkerSettings:
     selected: bool
     priority: int
     is_new: bool
+    last_run_at: datetime | None = None
 
 
 class StateStore:
@@ -165,6 +182,15 @@ class StateStore:
             if "engine" not in columns:
                 self._connection.execute(
                     "ALTER TABLE worker_settings ADD COLUMN engine TEXT NOT NULL DEFAULT ''"
+                )
+                self._connection.commit()
+            columns = {
+                str(row[1])
+                for row in self._connection.execute("PRAGMA table_info(worker_settings)").fetchall()
+            }
+            if "last_run_at" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE worker_settings ADD COLUMN last_run_at TEXT"
                 )
                 self._connection.commit()
 
@@ -251,7 +277,7 @@ class StateStore:
         """Return the stored settings, or None for an unknown Worker."""
         with self._lock:
             row = self._connection.execute(
-                "SELECT worker_name, engine, selected, priority, is_new"
+                "SELECT worker_name, engine, selected, priority, is_new, last_run_at"
                 " FROM worker_settings WHERE worker_name = ?",
                 (worker_name,),
             ).fetchone()
@@ -263,7 +289,30 @@ class StateStore:
             selected=bool(row[2]),
             priority=int(row[3]),
             is_new=bool(row[4]),
+            last_run_at=_parse_last_run_at(row[5]),
         )
+
+    def get_last_run_at(self, worker_name: str) -> datetime | None:
+        """Return when a Worker was last seen running, if ever."""
+        settings = self.get_worker(worker_name)
+        if settings is None:
+            return None
+        return settings.last_run_at
+
+    def record_running(
+        self, worker_name: str, at: datetime | None = None
+    ) -> None:
+        """Remember that a Worker was running at `at` (now by default)."""
+        moment = at if at is not None else self.now()
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        self.ensure_worker(worker_name)
+        with self._lock:
+            self._connection.execute(
+                "UPDATE worker_settings SET last_run_at = ? WHERE worker_name = ?",
+                (moment.isoformat(), worker_name),
+            )
+            self._connection.commit()
 
     def known_worker_names(self) -> list[str]:
         """Return every Worker name with stored settings, in name order."""
