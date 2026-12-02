@@ -1,22 +1,55 @@
 <div id="workers" hx-get="/workers" hx-trigger="every 2s" hx-swap="outerHTML">
+  <section class="control-strip">
+    {% if run_enabled %}
+    <button type="button" hx-post="/run" hx-vals='{"run": "off"}' hx-target="#workers" hx-swap="outerHTML" title="Click to STOP: RUN then only observes and logs">RUN</button>
+    {% else %}
+    <button type="button" hx-post="/run" hx-vals='{"run": "on"}' hx-target="#workers" hx-swap="outerHTML" class="stopped" title="Click to RUN: manage selected Workers">STOPPED</button>
+    {% endif %}
+    <label class="limit">Running limit
+      <input type="number" name="limit" min="1" value="{{ running_limit }}" hx-post="/settings/limit" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML">
+    </label>
+    <div class="stat"><span class="muted">Running</span> <strong>Running {{ running_count }} / {{ running_limit }}</strong>{% if running_unselected_count %} <span class="muted small">({{ running_unselected_count }} not selected)</span>{% endif %}</div>
+  </section>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
   {% if rows %}
+  {% set ns = namespace(selected=[], unselected=[], unmanageable=[]) %}
+  {% for row in rows %}
+  {% if row.docker_state in ("missing", "duplicate") %}{% set _ = ns.unmanageable.append(row) %}{% elif row.selected %}{% set _ = ns.selected.append(row) %}{% else %}{% set _ = ns.unselected.append(row) %}{% endif %}
+  {% endfor %}
   <table>
     <thead>
       <tr>
+        <th>Selection</th>
         <th>Worker name</th>
         <th>Engine</th>
+        <th>Priority</th>
         <th>Docker state</th>
+        <th>Status</th>
+        <th></th>
       </tr>
     </thead>
+    {% for group, title in [(ns.selected, "Selected \u2014 managed by RUN, highest Priority first"), (ns.unselected, "Not selected \u2014 RUN never starts or stops these"), (ns.unmanageable, "Not manageable")] %}
+    {% if group %}
     <tbody>
-      {% for row in rows %}
+      <tr class="group"><th colspan="7">{{ title }}</th></tr>
+      {% for row in group %}
       <tr>
+        <td>{% if row.docker_state not in ("missing", "duplicate") %}<input type="checkbox" name="selected" value="on"{% if row.selected %} checked{% endif %} hx-post="/workers/{{ row.worker_name }}/selection" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML" title="Selection: RUN manages selected Workers">{% endif %}</td>
         <td>{{ row.worker_name }}</td>
         <td>{{ row.engine }}</td>
-        <td>{{ row.docker_state }}</td>
+        <td>{% if row.docker_state not in ("missing", "duplicate") %}<input type="number" name="priority" min="0" max="100" value="{{ row.priority }}" hx-post="/workers/{{ row.worker_name }}/priority" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML" title="Priority 0\u2013100; higher wins a slot first">{% else %}<span class="muted">{{ row.priority }}</span>{% endif %}</td>
+        <td>{{ row.docker_state }}{% if row.is_new %} <span class="badge">new</span>{% endif %}</td>
+        <td class="status">
+          <div class="headline">{{ row.status_headline }}</div>
+          <div class="small">{{ row.status_detail }}</div>
+          <div class="small muted">Next: {{ row.status_next }}</div>
+        </td>
+        <td>{% if row.docker_state == "missing" %}<button type="button" hx-post="/workers/{{ row.worker_name }}/forget" hx-target="#workers" hx-swap="outerHTML">Forget</button>{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>
+    {% endif %}
+    {% endfor %}
   </table>
   {% else %}
   <p>No Workers found.</p>

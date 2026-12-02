@@ -1,0 +1,212 @@
+"""State store: persisted operator settings in SQLite in the state directory.
+
+Settings are kept by Worker name, so they survive a container being
+recreated (new container id, same Worker name) and an Orchestrator restart.
+A first install starts with RUN off and a Running limit of 1; a newly
+discovered Worker starts unselected with Priority 50.
+"""
+
+import sqlite3
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_PRIORITY = 50
+DEFAULT_RUNNING_LIMIT = 1
+DEFAULT_RUN_ENABLED = False
+
+_RUN_KEY = "run_enabled"
+_LIMIT_KEY = "running_limit"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS worker_settings (
+    worker_name TEXT PRIMARY KEY,
+    engine TEXT NOT NULL DEFAULT '',
+    selected INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 50,
+    is_new INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS global_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+@dataclass(frozen=True)
+class WorkerSettings:
+    """Persisted operator settings of one Worker, kept by Worker name."""
+
+    worker_name: str
+    engine: str
+    selected: bool
+    priority: int
+    is_new: bool
+
+
+class StateStore:
+    """SQLite-backed operator settings. `path` is the database file.
+
+    Pass `None` for an in-memory database (tests and the Fake Host default).
+    """
+
+    def __init__(self, path: Path | str | None) -> None:
+        if path is None:
+            filename = ":memory:"
+        else:
+            db_path = Path(path)
+            if db_path.parent != Path(".") and str(db_path.parent) not in ("", "."):
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+            filename = str(db_path)
+        self._lock = threading.Lock()
+        self._connection = sqlite3.connect(filename, check_same_thread=False)
+        with self._lock:
+            self._connection.executescript(_SCHEMA)
+            columns = {
+                str(row[1])
+                for row in self._connection.execute("PRAGMA table_info(worker_settings)").fetchall()
+            }
+            if "engine" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE worker_settings ADD COLUMN engine TEXT NOT NULL DEFAULT ''"
+                )
+                self._connection.commit()
+
+    def get_worker(self, worker_name: str) -> WorkerSettings | None:
+        """Return the stored settings, or None for an unknown Worker."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT worker_name, engine, selected, priority, is_new"
+                " FROM worker_settings WHERE worker_name = ?",
+                (worker_name,),
+            ).fetchone()
+        if row is None:
+            return None
+        return WorkerSettings(
+            worker_name=row[0],
+            engine=row[1],
+            selected=bool(row[2]),
+            priority=int(row[3]),
+            is_new=bool(row[4]),
+        )
+
+    def known_worker_names(self) -> list[str]:
+        """Return every Worker name with stored settings, in name order."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT worker_name FROM worker_settings ORDER BY worker_name"
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def ensure_worker(self, worker_name: str, engine: str = "") -> WorkerSettings:
+        """Return stored settings, inserting defaults for a new Worker.
+
+        The engine is refreshed whenever discovery reports one, so a
+        `missing` Worker keeps its last seen engine.
+        """
+        existing = self.get_worker(worker_name)
+        if existing is None:
+            with self._lock:
+                self._connection.execute(
+                    "INSERT OR IGNORE INTO worker_settings"
+                    " (worker_name, engine, selected, priority, is_new)"
+                    " VALUES (?, ?, 0, 50, 1)",
+                    (worker_name, engine),
+                )
+                self._connection.commit()
+        elif engine and engine != existing.engine:
+            with self._lock:
+                self._connection.execute(
+                    "UPDATE worker_settings SET engine = ? WHERE worker_name = ?",
+                    (engine, worker_name),
+                )
+                self._connection.commit()
+        stored = self.get_worker(worker_name)
+        assert stored is not None
+        return stored
+
+    def set_selected(self, worker_name: str, selected: bool) -> WorkerSettings:
+        """Persist Selection and clear the `new` badge."""
+        self.ensure_worker(worker_name)
+        with self._lock:
+            self._connection.execute(
+                "UPDATE worker_settings SET selected = ?, is_new = 0 WHERE worker_name = ?",
+                (1 if selected else 0, worker_name),
+            )
+            self._connection.commit()
+        stored = self.get_worker(worker_name)
+        assert stored is not None
+        return stored
+
+    def set_priority(self, worker_name: str, priority: int) -> WorkerSettings:
+        """Persist Priority and clear the `new` badge."""
+        self.ensure_worker(worker_name)
+        with self._lock:
+            self._connection.execute(
+                "UPDATE worker_settings SET priority = ?, is_new = 0 WHERE worker_name = ?",
+                (priority, worker_name),
+            )
+            self._connection.commit()
+        stored = self.get_worker(worker_name)
+        assert stored is not None
+        return stored
+
+    def clear_new(self, worker_name: str) -> None:
+        """Drop the `new` badge without changing anything else."""
+        self.ensure_worker(worker_name)
+        with self._lock:
+            self._connection.execute(
+                "UPDATE worker_settings SET is_new = 0 WHERE worker_name = ?",
+                (worker_name,),
+            )
+            self._connection.commit()
+
+    def remove_worker(self, worker_name: str) -> None:
+        """Drop all stored settings of one Worker (Forget)."""
+        with self._lock:
+            self._connection.execute(
+                "DELETE FROM worker_settings WHERE worker_name = ?",
+                (worker_name,),
+            )
+            self._connection.commit()
+
+    def get_running_limit(self) -> int:
+        """Return the persisted Running limit (1 on a first install)."""
+        value = self._get_global(_LIMIT_KEY)
+        if value is None:
+            return DEFAULT_RUNNING_LIMIT
+        return int(value)
+
+    def set_running_limit(self, limit: int) -> None:
+        """Persist the Running limit."""
+        self._set_global(_LIMIT_KEY, str(limit))
+
+    def is_run_enabled(self) -> bool:
+        """Return the persisted RUN switch (off on a first install)."""
+        value = self._get_global(_RUN_KEY)
+        if value is None:
+            return DEFAULT_RUN_ENABLED
+        return value == "1"
+
+    def set_run_enabled(self, enabled: bool) -> None:
+        """Persist the RUN switch."""
+        self._set_global(_RUN_KEY, "1" if enabled else "0")
+
+    def _get_global(self, key: str) -> str | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT value FROM global_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row[0])
+
+    def _set_global(self, key: str, value: str) -> None:
+        with self._lock:
+            self._connection.execute(
+                "INSERT INTO global_settings (key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            self._connection.commit()
