@@ -204,6 +204,14 @@ class Host(Protocol):
         """
         ...
 
+    def read_command(self, container_id: str, request_id: str) -> StatusCommand:
+        """Fetch one committed operator command by request id.
+
+        Used to follow up an ambiguous mutation with the same id instead
+        of resubmitting it.
+        """
+        ...
+
     def read_attempts_offline(
         self, container_id: str
     ) -> tuple[AttemptSummary, ...]:

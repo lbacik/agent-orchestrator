@@ -617,6 +617,23 @@ class FakeHost:
             has_retained_attempt=bool(self._retained.get(worker_name, False)),
         )
 
+    def read_command(self, container_id: str, request_id: str) -> StatusCommand:
+        """Fetch one recorded command by request id."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "rejected", f"Unknown container: {container_id}."
+            )
+        self._ensure_drain_state(target.worker_name, target.docker_state)
+        for command in self._recent.get(target.worker_name, []):
+            if command.request_id == request_id:
+                return command
+        raise HostError("rejected", f"Unknown command: {request_id}.")
+
     # Test helpers for Intake, Attempt and recent_commands.
 
     def get_intake(self, worker_name: str) -> str:
