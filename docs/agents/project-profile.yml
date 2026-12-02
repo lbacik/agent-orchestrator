@@ -1,0 +1,25 @@
+# Project Profile (schema 2): the Validation Contract coding-agent Workers
+# run on this repository (agent-forge instance agent-orchestrator-rex,
+# Workflows `implement` and `merge`). It mirrors the `check` job of
+# .github/workflows/ci.yml, so it is red exactly when CI is:
+#   uv sync --locked; uv run --locked pytest; uv run --locked mypy
+# `--junit-xml` is added for evidence. Python 3.13 with uv, as
+# `.python-version` and `requires-python` say.
+schema: 2
+language: python
+working_directory: "."
+toolchain:
+  python: "3.13"
+  package_manager: uv
+commands:
+  bootstrap: uv sync --locked
+  test_all: uv run --locked pytest -q --junit-xml={evidence_dir}/test_all.xml
+  test_targeted: uv run --locked pytest -q --junit-xml={evidence_dir}/test_targeted.xml {path}
+evidence:
+  format: junit-xml
+  test_all: "{evidence_dir}/test_all.xml"
+  test_targeted: "{evidence_dir}/test_targeted.xml"
+checks:
+  - name: mypy
+    command: uv run --locked mypy
+services: []
