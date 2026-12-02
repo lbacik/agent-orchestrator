@@ -5,7 +5,8 @@ FastAPI, Jinja2, HTMX and plain CSS. HTMX is bundled in the package
 (`src/agent_orchestrator/static/htmx.min.js`), so neither Node.js nor an
 external CDN is needed to build or run the app.
 
-The status field currently shows fixture data and needs no Docker socket.
+The Inventory panel lists the Workers from a Fake Host seeded with demo Workers
+and needs no Docker socket.
 
 ## Local development
 
@@ -27,7 +28,7 @@ uv run uvicorn agent_orchestrator.app:create_app --factory --reload
 ## Checks
 
 ```sh
-uv run pytest                     # smoke tests for the page, fragment and assets
+uv run pytest                     # Inventory core, page, fragment and asset tests
 uv run mypy                       # type checking
 ```
 
