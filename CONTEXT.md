@@ -35,3 +35,23 @@ _Avoid_: total queue, workload
 **Probe**:
 A short-lived, read-only container of a stopped Worker's image that reads its Queue Count from the tracker without starting the engine or opening a Claim.
 _Avoid_: Offline Read (which is networkless and never reaches the tracker), dry run
+
+**Priority**:
+The operator's integer rank of a Worker from 0 to 100, kept by Worker name; a higher value wins a slot first. A newly discovered Worker has Priority 50.
+_Avoid_: weight, order
+
+**Uncovered Demand**:
+The part of a Worker's eligible items that no Worker ranked above it already covers. A Worker with no Uncovered Demand is not started.
+_Avoid_: residual queue, own backlog
+
+**Drain**:
+Closing a Worker's Intake with the contract `stop` and waiting until it has no active Attempt. The current task always finishes; a Drain is never `docker stop`.
+_Avoid_: shutdown, graceful stop
+
+**Preemption**:
+Draining a running Worker so that a Worker of strictly higher Priority with Uncovered Demand takes its slot. Equal Priority never preempts.
+_Avoid_: eviction, displacement
+
+**Hold**:
+A Worker's Intake closed by anyone other than RUN. RUN neither starts nor resumes a held Worker.
+_Avoid_: paused (a contract instance state), disabled
