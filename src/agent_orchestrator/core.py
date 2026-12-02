@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-from agent_orchestrator.host import DiscoveredContainer, Host
+from agent_orchestrator.host import DiscoveredContainer, Host, HostError
 from agent_orchestrator.operation_log import (
     OperationEntry,
     OperationGroup,
@@ -66,16 +66,33 @@ class OrchestratorCore:
             self._store.set_clock(clock)
         self._containers: list[DiscoveredContainer] = []
         self._rows: tuple[WorkerRow, ...] = ()
+        self._discovery_error: str | None = None
         self._previous: dict[str, list[DiscoveredContainer]] | None = None
 
     def cycle(self) -> None:
-        """Run one discovery round and refresh the Worker-rows view."""
-        self._containers = list(self._host.discover())
+        """Run one discovery round and refresh the Worker-rows view.
+
+        When Docker state cannot be read the last Inventory is kept and the
+        domain outcome (e.g. ``docker-unreadable``) is remembered; RUN must
+        not act on a stale picture of the host.
+        """
+        try:
+            containers = list(self._host.discover())
+        except HostError as exc:
+            self._discovery_error = exc.outcome
+            return
+        self._discovery_error = None
+        self._containers = containers
         for container in self._containers:
             self._store.ensure_worker(container.worker_name, container.engine)
         self._record_observed()
         self._store.prune_operations()
         self._rebuild()
+
+    @property
+    def discovery_error(self) -> str | None:
+        """Return the last discovery outcome, if Docker state was unreadable."""
+        return self._discovery_error
 
     def worker_rows(self) -> tuple[WorkerRow, ...]:
         """Return the current Worker-rows view from the last cycle.
