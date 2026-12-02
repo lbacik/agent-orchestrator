@@ -1,4 +1,5 @@
 import argparse
+from pathlib import Path
 
 import uvicorn
 
@@ -7,5 +8,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the Agent Orchestrator web UI.")
     parser.add_argument("--host", default="127.0.0.1", help="interface to bind")
     parser.add_argument("--port", type=int, default=8000, help="port to listen on")
+    parser.add_argument(
+        "--state-dir",
+        default="/data",
+        help="state directory holding state.db (env AGENT_ORCHESTRATOR_STATE_DIR overrides when flag is default)",
+    )
+    parser.add_argument(
+        "--docker",
+        default=None,
+        help="docker binary (default: AGENTFLEET_DOCKER env or 'docker')",
+    )
     args = parser.parse_args()
-    uvicorn.run("agent_orchestrator.app:create_app", factory=True, host=args.host, port=args.port)
+
+    # Import here so --help stays fast and unit imports stay light.
+    from agent_orchestrator.app import create_app, create_real_core
+
+    core = create_real_core(state_dir=Path(args.state_dir), docker=args.docker)
+    app = create_app(core)
+    uvicorn.run(app, host=args.host, port=args.port)
