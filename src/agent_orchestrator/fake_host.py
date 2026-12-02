@@ -90,6 +90,8 @@ class FakeHost:
         self.call_order: list[tuple[str, ...]] = []
         self.fail_contract_stop: set[str] = set()
         self.fail_contract_resume: set[str] = set()
+        self.ambiguous_stop: set[str] = set()
+        self.ambiguous_resume: set[str] = set()
         # Serialized Docker tracking.
         self._docker_active: int = 0
         self.max_concurrent_docker: int = 0
@@ -527,6 +529,9 @@ class FakeHost:
         if not expect_repo:
             raise HostError("stop-failed", "Missing --expect-repo.")
         self._ensure_drain_state(worker_name, target.docker_state)
+        for existing in self._recent.get(worker_name, []):
+            if existing.request_id == request_id:
+                return
         if self._attempts.get(worker_name) is None:
             self._record_command(
                 worker_name, "stop", request_id, "completed", expect_repo
@@ -541,6 +546,10 @@ class FakeHost:
             self._intakes[worker_name] = "closed"
             self._instance_states[worker_name] = "draining"
             self._pending_stop[worker_name] = request_id
+        if container_id in self.ambiguous_stop:
+            raise HostError(
+                "stop-ambiguous", f"Fake contract stop ambiguous: {container_id}."
+            )
 
     def request_resume(
         self, container_id: str, request_id: str, expect_repo: str
@@ -566,6 +575,9 @@ class FakeHost:
         if not expect_repo:
             raise HostError("resume-failed", "Missing --expect-repo.")
         self._ensure_drain_state(worker_name, target.docker_state)
+        for existing in self._recent.get(worker_name, []):
+            if existing.request_id == request_id:
+                return
         self._record_command(
             worker_name, "resume", request_id, "completed", expect_repo
         )
@@ -575,6 +587,11 @@ class FakeHost:
             self._instance_states[worker_name] = "idle"
         else:
             self._instance_states[worker_name] = "stopped"
+        if container_id in self.ambiguous_resume:
+            raise HostError(
+                "resume-ambiguous",
+                f"Fake contract resume ambiguous: {container_id}.",
+            )
 
     def read_status(self, container_id: str) -> WorkerStatus:
         """Return Intake, instance state, Attempt and newest-20 commands."""
