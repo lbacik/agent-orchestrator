@@ -1,0 +1,146 @@
+"""Operation log: persisted, structured record of Operations and observations.
+
+Every entry keeps structured fields (time, operation id, source, Worker
+name, action, reason, outcome). Human-readable text is rendered from those
+fields and never stored as the only record. Entries sharing one operation
+id belong to one Operation and are shown grouped.
+"""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+OperationSource = Literal["run", "operator", "observed"]
+
+RETENTION_DAYS = 30
+
+Clock = Callable[[], datetime]
+
+
+def utcnow() -> datetime:
+    """Return the current UTC time with timezone info."""
+    return datetime.now(timezone.utc)
+
+
+@dataclass(frozen=True)
+class OperationEntry:
+    """One structured Operation log entry."""
+
+    seq: int
+    recorded_at: datetime
+    operation_id: str
+    source: OperationSource
+    worker_name: str
+    action: str
+    reason: dict[str, Any]
+    outcome: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the machine-readable form with all structured fields."""
+        return {
+            "seq": self.seq,
+            "recorded_at": self.recorded_at.isoformat(),
+            "operation_id": self.operation_id,
+            "source": self.source,
+            "worker_name": self.worker_name,
+            "action": self.action,
+            "reason": dict(self.reason),
+            "outcome": self.outcome,
+        }
+
+
+@dataclass(frozen=True)
+class OperationGroup:
+    """Entries sharing one operation id, in recorded order."""
+
+    operation_id: str
+    entries: tuple[OperationEntry, ...]
+
+
+def group_by_operation(entries: Sequence[OperationEntry]) -> list[OperationGroup]:
+    """Group entries by operation id, preserving first-seen order."""
+    order: list[str] = []
+    buckets: dict[str, list[OperationEntry]] = {}
+    for entry in entries:
+        if entry.operation_id not in buckets:
+            buckets[entry.operation_id] = []
+            order.append(entry.operation_id)
+        buckets[entry.operation_id].append(entry)
+    return [
+        OperationGroup(operation_id=op_id, entries=tuple(buckets[op_id])) for op_id in order
+    ]
+
+
+def _format_bool(value: object) -> str:
+    if value is True:
+        return "on"
+    if value is False:
+        return "off"
+    return str(value)
+
+
+def format_entry_text(entry: OperationEntry) -> str:
+    """Render human-readable text from the entry's structured fields."""
+    when = entry.recorded_at.isoformat()
+    worker = entry.worker_name if entry.worker_name else "global"
+    reason = entry.reason
+    if entry.source == "operator":
+        if entry.action == "selection":
+            return (
+                f"{when} operator set Selection of {worker}"
+                f" from {_format_bool(reason.get('old'))}"
+                f" to {_format_bool(reason.get('new'))} ({entry.outcome})"
+            )
+        if entry.action == "priority":
+            return (
+                f"{when} operator set Priority of {worker}"
+                f" from {reason.get('old')} to {reason.get('new')} ({entry.outcome})"
+            )
+        if entry.action == "running_limit":
+            return (
+                f"{when} operator set Running limit"
+                f" from {reason.get('old')} to {reason.get('new')} ({entry.outcome})"
+            )
+        if entry.action == "forget":
+            return (
+                f"{when} operator forgot {worker}"
+                f" (was selected={_format_bool(reason.get('old_selected'))},"
+                f" priority={reason.get('old_priority')}) ({entry.outcome})"
+            )
+        if entry.action == "run":
+            return (
+                f"{when} operator set RUN"
+                f" from {_format_bool(reason.get('old'))}"
+                f" to {_format_bool(reason.get('new'))} ({entry.outcome})"
+            )
+        return (
+            f"{when} operator {entry.action} of {worker}"
+            f" {reason} ({entry.outcome})"
+        )
+    if entry.source == "observed":
+        if entry.action == "appeared":
+            container = str(reason.get("container_id", ""))
+            engine = str(reason.get("engine", ""))
+            extra = f" container {container} engine {engine}".rstrip()
+            return f"{when} observed Worker {worker} appeared ({extra})".rstrip() + (
+                f" ({entry.outcome})" if entry.outcome else ""
+            )
+        if entry.action == "missing":
+            return f"{when} observed Worker {worker} went missing ({entry.outcome})"
+        if entry.action == "duplicate":
+            ids = reason.get("container_ids", [])
+            joined = ", ".join(str(item) for item in ids) if isinstance(ids, list) else str(ids)
+            return (
+                f"{when} observed Worker {worker} became duplicate"
+                f" ({joined}) ({entry.outcome})"
+            )
+        if entry.action == "docker_start":
+            return f"{when} observed Worker {worker} started manually ({entry.outcome})"
+        if entry.action == "docker_stop":
+            return f"{when} observed Worker {worker} stopped manually ({entry.outcome})"
+        return f"{when} observed Worker {worker} {entry.action} ({entry.outcome})"
+    return (
+        f"{when} {entry.source} {entry.action} of {worker}"
+        f" {reason} ({entry.outcome})"
+    )
