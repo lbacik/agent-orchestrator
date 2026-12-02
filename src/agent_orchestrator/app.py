@@ -284,6 +284,7 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
                     "successor": view.successor,
                     "started_at": view.started_at.isoformat(),
                     "operation_id": view.operation_id,
+                    "kind": view.kind,
                 }
                 for view in reconciled.drain_views
             ],
