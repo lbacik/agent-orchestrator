@@ -52,6 +52,15 @@ class DiscoveredContainer:
 
 
 @dataclass(frozen=True)
+class AttemptSummary:
+    """One entry of an Offline Read `attempts list` (newest first)."""
+
+    attempt_id: str
+    finished: bool = True
+    attention_required: bool = False
+
+
+@dataclass(frozen=True)
 class StatusCommand:
     """One committed operator command in `recent_commands` (newest first)."""
 
@@ -72,6 +81,7 @@ class WorkerStatus:
     has_attempt: bool = False
     pending_stop: str | None = None
     recent_commands: tuple[StatusCommand, ...] = ()
+    has_retained_attempt: bool = False
 
 
 class HostError(Exception):
@@ -176,5 +186,16 @@ class Host(Protocol):
 
         Reports Intake state, `instance.state`, whether an Attempt is active,
         the pending stop request and `recent_commands` (newest 20 first).
+        """
+        ...
+
+    def read_attempts_offline(
+        self, container_id: str
+    ) -> tuple[AttemptSummary, ...]:
+        """Return an Offline Read of `attempts list` for one container.
+
+        Networkless and never reaching the tracker; used for stopped
+        Workers to find unfinished Attempts. Raises HostError when the
+        Offline Read cannot be served.
         """
         ...

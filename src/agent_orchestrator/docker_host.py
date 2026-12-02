@@ -8,6 +8,7 @@ from agent_operator_contract import CONTRACT_MAJOR
 from agent_operator_contract import client as contract_client
 
 from agent_orchestrator.host import (
+    AttemptSummary,
     DiscoveredContainer,
     DockerUnreadableError,
     HostError,
@@ -165,3 +166,25 @@ class DockerContractHost:
         raise HostError(
             "status-failed", "Contract status is not supported on contract 1.2."
         )
+
+    def read_attempts_offline(
+        self, container_id: str
+    ) -> tuple[AttemptSummary, ...]:
+        """Return an Offline Read of `attempts list`; unsupported on 1.2."""
+        _ = container_id
+        raise HostError(
+            "attempts-failed",
+            "Contract attempts list is not supported on contract 1.2.",
+        )
+
+    def read_attempts(
+        self, container_id: str
+    ) -> tuple[AttemptSummary, ...]:
+        """Alias for the Offline Read of `attempts list`."""
+        return self.read_attempts_offline(container_id)
+
+    def list_attempts(
+        self, container_id: str
+    ) -> tuple[AttemptSummary, ...]:
+        """Alias for the Offline Read of `attempts list`."""
+        return self.read_attempts_offline(container_id)
