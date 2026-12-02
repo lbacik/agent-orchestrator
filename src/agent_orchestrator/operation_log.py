@@ -175,6 +175,13 @@ def format_entry_text(entry: OperationEntry) -> str:
         if entry.action == "drain":
             successor = reason.get("successor", "?")
             request_id = reason.get("request_id", "?")
+            cause = reason.get("cause")
+            if cause is not None:
+                return (
+                    f"{when} run drained Worker {worker}"
+                    f" for {successor} (request {request_id})"
+                    f" cancelled ({cause}) ({entry.outcome})"
+                )
             return (
                 f"{when} run drained Worker {worker}"
                 f" for {successor} (request {request_id}) ({entry.outcome})"
@@ -187,6 +194,12 @@ def format_entry_text(entry: OperationEntry) -> str:
             )
         if entry.action == "resume":
             container_id = reason.get("container_id", "?")
+            if reason.get("already_open"):
+                return (
+                    f"{when} run resumed Worker {worker}"
+                    f" (container {container_id} already open)"
+                    f" ({entry.outcome})"
+                )
             return (
                 f"{when} run resumed Worker {worker}"
                 f" (container {container_id}) ({entry.outcome})"

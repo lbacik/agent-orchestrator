@@ -417,6 +417,27 @@ class FakeHost:
         if not expect_repo:
             raise HostError("resume-failed", "Missing --expect-repo.")
         self._ensure_drain_state(worker_name, target.docker_state)
+        # Engine-specific answer on an already open Intake: simple-coding-agent
+        # answers `rejected` (nothing stored), coding-agent answers `completed`.
+        # Both count as success for RUN; the core treats `rejected` with an
+        # open Intake as success.
+        if self._intakes.get(worker_name) == "open":
+            engine = target.engine or ""
+            if "simple" in engine.lower():
+                raise HostError(
+                    "rejected",
+                    f"Fake resume rejected (already open): {container_id}.",
+                )
+            self._record_command(
+                worker_name, "resume", request_id, "completed", expect_repo
+            )
+            self._intakes[worker_name] = "open"
+            self._pending_stop[worker_name] = None
+            if target.docker_state == "running":
+                self._instance_states[worker_name] = "idle"
+            else:
+                self._instance_states[worker_name] = "stopped"
+            return
         self._record_command(
             worker_name, "resume", request_id, "completed", expect_repo
         )

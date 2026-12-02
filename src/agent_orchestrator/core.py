@@ -115,6 +115,7 @@ class WorkerRow:
     queue_complete: bool = field(default=True, compare=False)
     queue_unknown_reason: str | None = field(default=None, compare=False)
     queue_display: str = field(default="", compare=False)
+    intake: str = field(default="open", compare=False)
 
 
 class OrchestratorCore:
@@ -155,6 +156,7 @@ class OrchestratorCore:
         self._probe_last_start: dict[str, datetime] = {}
         self._probe_cursor: str | None = None
         self._drains: dict[str, _Drain] = {}
+        self._run_closed: set[str] = set()
 
     def cycle(self) -> None:
         """Run one discovery round and refresh the Worker-rows view.
@@ -189,6 +191,8 @@ class OrchestratorCore:
         if run_on and not read_only and not is_first:
             self._run_starts(now)
             self._run_rotations(now)
+        elif not run_on and not read_only and not is_first:
+            self._cancel_drains_on_stop()
         self._rebuild()
         self._cycles_completed += 1
 
@@ -822,6 +826,234 @@ class OrchestratorCore:
         uncovered = uncovered_by_rank(ranked_names, queues)
         return grouped, ranked_names, uncovered
 
+    def _read_intake(self, container_id: str) -> str:
+        """Return the Intake state for one container, defaulting to open."""
+        read_status = getattr(self._host, "read_status", None)
+        if read_status is None:
+            return "open"
+        try:
+            status: WorkerStatus = read_status(container_id)
+        except Exception:
+            return "open"
+        intake = getattr(status, "intake", "open")
+        if isinstance(intake, str) and intake in ("open", "closed"):
+            return intake
+        return "open"
+
+    def _is_run_owned(self, container_id: str) -> bool:
+        """Return True when RUN itself closed the Intake (orch- request)."""
+        read_status = getattr(self._host, "read_status", None)
+        if read_status is None:
+            return False
+        try:
+            status: WorkerStatus = read_status(container_id)
+        except Exception:
+            return False
+        newest = self._newest_stop_resume(status)
+        if newest is None:
+            return False
+        request_id = getattr(newest, "request_id", None)
+        if request_id is None and isinstance(newest, dict):
+            request_id = newest.get("request_id")
+        return isinstance(request_id, str) and request_id.startswith(
+            ORCH_REQUEST_PREFIX
+        )
+
+    def _resume_and_log(
+        self, *, operation_id: str, worker_name: str, container_id: str
+    ) -> bool:
+        """Send `resume` and log it; `rejected` on open Intake is success."""
+        resume_id = self._new_orch_request_id()
+        request_resume = getattr(self._host, "request_resume", None)
+        if request_resume is None:
+            return False
+        try:
+            request_resume(container_id, resume_id, ROTATION_EXPECT_REPO)
+        except HostError as exc:
+            if exc.outcome == "rejected":
+                try:
+                    intake = self._read_intake(container_id)
+                except Exception:
+                    intake = ""
+                if intake == "open":
+                    self._log_rotation(
+                        operation_id=operation_id,
+                        worker_name=worker_name,
+                        action="resume",
+                        reason={
+                            "container_id": container_id,
+                            "request_id": resume_id,
+                            "already_open": True,
+                        },
+                        outcome="resumed",
+                    )
+                    return True
+            self._log_rotation(
+                operation_id=operation_id,
+                worker_name=worker_name,
+                action="resume",
+                reason={
+                    "container_id": container_id,
+                    "request_id": resume_id,
+                    "error": exc.outcome,
+                },
+                outcome="failed",
+            )
+            return False
+        else:
+            self._log_rotation(
+                operation_id=operation_id,
+                worker_name=worker_name,
+                action="resume",
+                reason={
+                    "container_id": container_id,
+                    "request_id": resume_id,
+                },
+                outcome="resumed",
+            )
+            return True
+
+    def _drain_cancel_reason(
+        self,
+        drain: _Drain,
+        grouped: dict[str, list[DiscoveredContainer]],
+        ranked_names: list[str],
+        uncovered: dict[str, set[tuple[str, int]] | None],
+        priorities: dict[str, int],
+    ) -> str | None:
+        """Return why a Drain no longer holds, or None when still valid.
+
+        Only Drains with a still-running singleton victim are cancelled
+        with `resume` here. Anything else (victim stopped, missing or
+        duplicated) is left for `_progress_drains` to supersede, preserving
+        the established `superseded` outcome for external Docker changes.
+        """
+        victim_matches = grouped.get(drain.victim, [])
+        if len(victim_matches) != 1:
+            return None
+        if victim_matches[0].docker_state != "running":
+            return None
+        successor_matches = grouped.get(drain.successor, [])
+        if len(successor_matches) != 1:
+            return "successor-unavailable"
+        successor = successor_matches[0]
+        if successor.docker_state != "stopped":
+            return "successor-running"
+        successor_settings = self._store.get_worker(drain.successor)
+        if successor_settings is None or not successor_settings.selected:
+            return "successor-unselected"
+        need = uncovered.get(drain.successor)
+        if need is None or len(need) == 0:
+            return "successor-no-uncovered-demand"
+        victim_settings = self._store.get_worker(drain.victim)
+        if victim_settings is None or not victim_settings.selected:
+            return "victim-unselected"
+        victim_uncovered = uncovered.get(drain.victim)
+        if victim_uncovered is None:
+            return "victim-unknown"
+        if len(victim_uncovered) != 0:
+            return "victim-has-uncovered-demand"
+        victim_priority = priorities.get(drain.victim, 50)
+        successor_priority = priorities.get(drain.successor, 50)
+        if victim_priority >= successor_priority:
+            return "priority-changed"
+        return None
+
+    def _cancel_drain(self, drain: _Drain, cause: str) -> None:
+        """Cancel one Drain with `resume` when RUN owns a running Intake."""
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        victim_matches = grouped.get(drain.victim, [])
+        victim_running_owned = False
+        victim_container_id: str | None = None
+        if len(victim_matches) == 1 and victim_matches[0].docker_state == "running":
+            victim_container_id = victim_matches[0].container_id
+            victim_running_owned = self._is_run_owned(victim_container_id)
+        if victim_running_owned and victim_container_id is not None:
+            resumed = self._resume_and_log(
+                operation_id=drain.operation_id,
+                worker_name=drain.victim,
+                container_id=victim_container_id,
+            )
+            if resumed:
+                self._run_closed.discard(drain.victim)
+        elif victim_container_id is not None:
+            # Victim still running but RUN no longer owns the Intake
+            # (external overtake): drop the RUN-closed marker.
+            if not self._is_run_owned(victim_container_id):
+                self._run_closed.discard(drain.victim)
+        self._log_rotation(
+            operation_id=drain.operation_id,
+            worker_name=drain.successor,
+            action="drain",
+            reason={
+                "victim": drain.victim,
+                "successor": drain.successor,
+                "request_id": drain.request_id,
+                "cause": cause,
+            },
+            outcome="cancelled",
+        )
+        self._drains.pop(drain.successor, None)
+
+    def _cancel_stale_drains(self, now: datetime) -> None:
+        """Cancel Drains whose reason no longer holds with `resume`."""
+        if not self._drains:
+            return
+        grouped, ranked_names, uncovered = self._ranking_snapshot(now)
+        priorities: dict[str, int] = {}
+        for worker_name in ranked_names:
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            priorities[worker_name] = settings.priority
+        for worker_name in list(grouped):
+            settings = self._store.get_worker(worker_name)
+            if settings is not None and worker_name not in priorities:
+                priorities[worker_name] = settings.priority
+        for successor in sorted(list(self._drains)):
+            drain = self._drains.get(successor)
+            if drain is None:
+                continue
+            reason = self._drain_cancel_reason(
+                drain, grouped, ranked_names, uncovered, priorities
+            )
+            if reason is not None:
+                self._cancel_drain(drain, reason)
+
+    def _cancel_drains_on_stop(self) -> None:
+        """Cancel every Drain after STOP with `resume` for RUN-owned Intake.
+
+        A Docker operation already in flight when STOP is pressed completes
+        and is logged: at most one ready rotation still runs its Docker
+        stop/start pair on the stopping cycle; every other Drain is
+        cancelled with `resume` for Workers still running with RUN-owned
+        Intake. Workers are never stopped for nothing and STOP itself never
+        starts a new Drain.
+        """
+        if not hasattr(self._host, "request_resume"):
+            self._drains.clear()
+            return
+        if self._store.read_only:
+            return
+        # Complete one in-flight (ready) rotation so a Docker operation
+        # already due still finishes and is logged.
+        ready: list[_Drain] = []
+        for successor in sorted(list(self._drains)):
+            drain = self._drains.get(successor)
+            if drain is None:
+                continue
+            if self._drain_ready(drain) == "ready":
+                ready.append(drain)
+        if ready:
+            ready.sort(key=lambda item: (item.started_at, item.successor))
+            self._finish_rotation(ready[0])
+        for successor in sorted(list(self._drains)):
+            drain = self._drains.get(successor)
+            if drain is None:
+                continue
+            self._cancel_drain(drain, "run-stopped")
+
     def _run_rotations(self, now: datetime) -> None:
         """Progress Drains in parallel, then rotate slots with lazy Drain.
 
@@ -833,6 +1065,18 @@ class OrchestratorCore:
         """
         if not hasattr(self._host, "request_stop"):
             return
+        limit = self._store.get_running_limit()
+        running = sum(
+            1 for item in self._containers if item.docker_state == "running"
+        )
+        if running < limit and self._drains:
+            for successor in sorted(list(self._drains)):
+                drain = self._drains.get(successor)
+                if drain is None:
+                    continue
+                self._cancel_drain(drain, "slot-freed")
+            return
+        self._cancel_stale_drains(now)
         self._progress_drains(now)
         self._create_drains(now)
 
@@ -1090,35 +1334,13 @@ class OrchestratorCore:
             except Exception:
                 should_resume = False
         if should_resume:
-            resume_id = self._new_orch_request_id()
-            try:
-                request_resume = getattr(self._host, "request_resume")
-                request_resume(
-                    successor.container_id, resume_id, ROTATION_EXPECT_REPO
-                )
-            except HostError as exc:
-                self._log_rotation(
-                    operation_id=drain.operation_id,
-                    worker_name=drain.successor,
-                    action="resume",
-                    reason={
-                        "container_id": successor.container_id,
-                        "request_id": resume_id,
-                        "error": exc.outcome,
-                    },
-                    outcome="failed",
-                )
-            else:
-                self._log_rotation(
-                    operation_id=drain.operation_id,
-                    worker_name=drain.successor,
-                    action="resume",
-                    reason={
-                        "container_id": successor.container_id,
-                        "request_id": resume_id,
-                    },
-                    outcome="resumed",
-                )
+            resumed = self._resume_and_log(
+                operation_id=drain.operation_id,
+                worker_name=drain.successor,
+                container_id=successor.container_id,
+            )
+            if resumed:
+                self._run_closed.discard(drain.successor)
         self._drains.pop(drain.successor, None)
 
     def _create_drains(self, now: datetime) -> None:
@@ -1220,6 +1442,7 @@ class OrchestratorCore:
                 started_at=now,
             )
             drained_victims.add(victim_name)
+            self._run_closed.add(victim_name)
 
     def _record_observed(self) -> None:
         """Diff this cycle's observation against the previous one."""
@@ -1701,6 +1924,7 @@ class OrchestratorCore:
                     queue_complete=True,
                     queue_unknown_reason=reason,
                     queue_display=f"unknown ({reason})",
+                    intake="unknown",
                 )
                 unmanageable_rows.append(row)
                 continue
@@ -1718,6 +1942,24 @@ class OrchestratorCore:
             )
             if override is not None:
                 headline, detail, next_step = override
+            intake_state = "closed" if worker_name in self._run_closed else "open"
+            # Refresh from the host when the worker is tracked as RUN-closed:
+            # a single status read keeps the table accurate without polling
+            # every row. Untracked workers are shown as open.
+            if worker_name in self._run_closed:
+                try:
+                    fresh_intake = self._read_intake(matches[0].container_id)
+                except Exception:
+                    fresh_intake = intake_state
+                else:
+                    intake_state = fresh_intake
+                    if fresh_intake == "open":
+                        # Intake was reopened outside the cancellation path;
+                        # drop the stale RUN-closed marker.
+                        self._run_closed.discard(worker_name)
+            if intake_state == "closed":
+                if "Intake is closed" not in detail:
+                    detail = f"{detail} Intake is closed."
             row = WorkerRow(
                 worker_name=worker_name,
                 engine=engine,
@@ -1734,6 +1976,7 @@ class OrchestratorCore:
                 queue_complete=queue_complete,
                 queue_unknown_reason=queue_reason,
                 queue_display=queue_display,
+                intake=intake_state,
             )
             if settings.selected:
                 selected_rows.append(row)
@@ -1766,6 +2009,7 @@ class OrchestratorCore:
                     queue_complete=True,
                     queue_unknown_reason=reason,
                     queue_display=f"unknown ({reason})",
+                    intake="unknown",
                 )
             )
         selected_rows.sort(
