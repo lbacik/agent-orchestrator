@@ -19,6 +19,7 @@ PROTOTYPE_VARIANTS: dict[str, str] = {
     "A": "Table",
     "B": "Slots board",
     "C": "Summary + inspector",
+    "D": "Table + inspector (A+C)",
 }
 
 

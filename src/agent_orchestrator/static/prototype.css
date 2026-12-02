@@ -136,3 +136,13 @@ input:disabled, button:disabled { opacity: 0.5; cursor: not-allowed; }
 .proto-bar button:hover { background: #333; border-radius: 999px; }
 .proto-label { min-width: 9rem; text-align: center; }
 .proto-sep { width: 1px; height: 1.1rem; background: #555; margin: 0 0.3rem; }
+
+/* --- Variant D: table (A) + inspector (C) + folded log --- */
+.d-layout { display: grid; grid-template-columns: 1fr; gap: 1rem; align-items: start; }
+.d-layout.has-inspector { grid-template-columns: 1fr 26rem; }
+.d-layout.has-inspector .a-status .small { display: none; }
+.d-layout .a-workers tbody tr:not(.group) { cursor: pointer; }
+.d-layout .a-workers tbody tr:not(.group):hover td { background: var(--bg); }
+.d-layout .a-workers tr.is-picked td { background: var(--info-bg); }
+.d-inspector { position: sticky; top: 1rem; }
+.d-close { margin-left: auto; color: var(--muted); text-decoration: none; font-size: 1.1rem; }

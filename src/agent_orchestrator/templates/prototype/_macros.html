@@ -82,3 +82,56 @@
     First cycle after restart only observes. {{ w.next }}
   {%- else -%}{{ w.next }}{%- endif -%}
 {%- endmacro %}
+
+{# Inspector of one Worker (from variant C): why, next, settings, its own operations. #}
+{% macro inspector(w, s, close_href=none) -%}
+  <header class="c-ins-head">
+    <h2>{{ w.name }} <span class="muted small">{{ w.engine }}</span></h2>
+    {{ container(w) }}
+    {% if close_href %}<a class="d-close" href="{{ close_href }}" title="Close">✕</a>{% endif %}
+  </header>
+  <p class="c-big tone-{{ w.tone }}-text">{{ w.headline }}</p>
+  <dl class="c-facts">
+    <dt>Why</dt><dd>{{ w.detail }}</dd>
+    <dt>Next</dt><dd>{{ next_step(w, s) }}</dd>
+    <dt>Queue Count</dt><dd>{{ queue(w) }}</dd>
+    {% if w.drain_since %}<dt>Drain</dt><dd>in progress since {{ w.drain_since }}</dd>{% endif %}
+  </dl>
+  <div class="c-settings">
+    {% if w.docker in ("running", "exited") %}
+      {{ select_box(w, s, label=true) }}
+      {{ priority_input(w, s, label=true) }}
+    {% endif %}
+    {{ actions(w, s) }}
+  </div>
+  <h3>Operations on {{ w.name }}</h3>
+  <ul class="c-ops">
+    {% for e in s.log if e.worker == w.name %}
+    <li>
+      <span class="muted small">{{ e.time }}</span> {{ source(e.source) }} <strong>{{ e.action }}</strong>
+      {{ badge(e.outcome[0], e.outcome[1]) }}
+      <div class="small">{{ e.reason }}</div>
+      {% for t, step in e.steps %}<div class="small muted"><span class="mono">{{ t }}</span> {{ step }}</div>{% endfor %}
+    </li>
+    {% else %}
+    <li class="muted small">No operations yet.</li>
+    {% endfor %}
+  </ul>
+{%- endmacro %}
+
+{# Full Operation log, folded (from variant C). #}
+{% macro folded_log(s) -%}
+<details class="panel c-log">
+  <summary><strong>Operation log</strong> <span class="muted small">{{ s.log|length }} entries</span></summary>
+  <ul class="c-ops">
+    {% for e in s.log %}
+    <li>
+      <span class="muted small">{{ e.time }} · {{ e.op }}</span> {{ source(e.source) }} <strong>{{ e.action }}</strong> {{ e.worker }}
+      {{ badge(e.outcome[0], e.outcome[1]) }}
+      <div class="small">{{ e.reason }}</div>
+      {% for t, step in e.steps %}<div class="small muted"><span class="mono">{{ t }}</span> {{ step }}</div>{% endfor %}
+    </li>
+    {% endfor %}
+  </ul>
+</details>
+{%- endmacro %}

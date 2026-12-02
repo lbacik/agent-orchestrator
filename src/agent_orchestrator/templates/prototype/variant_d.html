@@ -1,0 +1,68 @@
+{# PROTOTYPE (#6) variant D, the operator's pick after round 1: the table of A;
+   clicking a Worker row opens C's inspector beside it; the Operation log folded as in C. #}
+{% import "prototype/_macros.html" as m %}
+{% set managed = ["running", "exited"] %}
+{% set sel = s.workers|selectattr("selected")|selectattr("docker", "in", managed)|sort(attribute="priority", reverse=true)|list %}
+{% set unsel = s.workers|rejectattr("selected")|selectattr("docker", "in", managed)|sort(attribute="name")|list %}
+{% set other = s.workers|rejectattr("docker", "in", managed)|list %}
+{% set picked = s.workers|selectattr("name", "equalto", inspect)|first %}
+{% set base = "?variant=D&scenario=" ~ s.scenario %}
+
+<section class="panel a-controls">
+  {{ m.run_switch(s) }}
+  {{ m.limit_input(s) }}
+  <div class="stat"><span class="muted">Running</span> <strong>{{ sum.running }} / {{ s.limit }}</strong>
+    {% if sum.running_unselected %}<span class="muted small">({{ sum.running_unselected }} not selected)</span>{% endif %}</div>
+  <div class="stat"><span class="muted">Demand</span> <strong>{{ s.demand }}</strong> <span class="muted small">items</span></div>
+  <div class="stat"><span class="muted">Draining</span> <strong>{{ sum.draining|length }}</strong></div>
+</section>
+
+<div class="d-layout {{ 'has-inspector' if picked }}">
+  <section class="panel">
+    <h2>Workers</h2>
+    <table class="a-workers">
+      <thead>
+        <tr><th title="Selection">Sel.</th><th>Worker</th><th>Priority</th><th>Container</th><th>Queue Count</th><th>Status</th><th></th></tr>
+      </thead>
+      {% for group, title in [(sel, "Selected — managed by RUN, highest Priority first"), (unsel, "Not selected — RUN never starts or stops these"), (other, "Not manageable")] %}
+        {% if group %}
+        <tbody>
+          <tr class="group"><th colspan="7">{{ title }}</th></tr>
+          {% for w in group %}
+          <tr class="tone-row-{{ w.tone }} {{ 'is-picked' if picked and picked.name == w.name }}"
+              data-href="{{ base }}&worker={{ w.name }}">
+            <td>{% if w.docker in managed %}{{ m.select_box(w, s) }}{% endif %}</td>
+            <td><strong>{{ w.name }}</strong>{% if w.new %} {{ m.badge("info", "new") }}{% endif %}<div class="muted small">{{ w.engine }}</div></td>
+            <td>{% if w.docker in managed %}{{ m.priority_input(w, s) }}{% else %}<span class="muted">{{ w.priority }}</span>{% endif %}</td>
+            <td>{{ m.container(w) }}</td>
+            <td>{{ m.queue(w) }}</td>
+            <td class="a-status">
+              <div class="headline tone-{{ w.tone }}-text">{{ w.headline }}</div>
+              <div class="small">{{ w.detail }}</div>
+              <div class="small muted">Next: {{ m.next_step(w, s) }}</div>
+            </td>
+            <td>{{ m.actions(w, s) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+        {% endif %}
+      {% endfor %}
+    </table>
+  </section>
+
+  {% if picked %}
+  <section class="panel c-inspector d-inspector">
+    {{ m.inspector(picked, s, close_href=base) }}
+  </section>
+  {% endif %}
+</div>
+
+{{ m.folded_log(s) }}
+
+<script>
+  document.querySelectorAll(".a-workers tr[data-href]").forEach((row) =>
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("input, button, label, a")) return;
+      location.href = row.dataset.href;
+    }));
+</script>
