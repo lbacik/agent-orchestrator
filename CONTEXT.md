@@ -19,3 +19,19 @@ _Avoid_: enabled, active
 **Inventory**:
 The set of Workers that discovery currently finds on the host, running or stopped. Containers without the contract labels, with an unsupported contract major, or created as one-off Compose runs are not in it.
 _Avoid_: fleet, worker list
+
+**Running limit**:
+The operator's maximum number of Workers from the Inventory that may run at the same time on the host. A Probe does not count toward it.
+_Avoid_: capacity, concurrency, slots (in prose)
+
+**Queue Count**:
+The number of tracker items on which a Worker would now open a new Claim under its own eligibility rules, whatever its Intake state. Items held by its active or Retained Attempt are excluded. An unknown Queue Count is never zero.
+_Avoid_: backlog, queue length
+
+**Demand**:
+The set of distinct tracker items, identified by repository and number, that at least one selected Worker could claim. Workers whose eligible items overlap share Demand, so their Queue Counts are never added together.
+_Avoid_: total queue, workload
+
+**Probe**:
+A short-lived, read-only container of a stopped Worker's image that reads its Queue Count from the tracker without starting the engine or opening a Claim.
+_Avoid_: Offline Read (which is networkless and never reaches the tracker), dry run
