@@ -83,3 +83,16 @@ class DockerContractHost:
         """
         _ = container_id
         raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
+
+    def start_probe(self, container_id: str) -> str:
+        """Start a Probe; always unsupported on contract 1.2.
+
+        Contract 1.2 has no ``queue`` capability, so no Probe can start.
+        """
+        _ = container_id
+        raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
+
+    def poll_probe(self, probe_id: str) -> QueueReading | None:
+        """Poll a Probe; always unsupported on contract 1.2."""
+        _ = probe_id
+        raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
