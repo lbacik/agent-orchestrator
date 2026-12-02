@@ -96,3 +96,27 @@ class Host(Protocol):
         with a domain outcome when the container cannot be stopped.
         """
         ...
+
+    def start_probe(self, container_id: str) -> str:
+        """Start a Probe for one stopped container and return its probe id.
+
+        A Probe is a short-lived, read-only container of the stopped
+        Worker's image that reads its Queue Count without starting it.
+        The call never blocks waiting for the Probe to finish; the result
+        is collected later with ``poll_probe``. At most one Probe runs on
+        the host at a time.
+
+        Raises QueueUnavailableError when no Probe can start right now and
+        QueueUnsupportedError when the container has no `queue` capability.
+        """
+        ...
+
+    def poll_probe(self, probe_id: str) -> QueueReading | None:
+        """Return a started Probe's result, or None while it still runs.
+
+        Returns the QueueReading once the Probe has finished. Returns None
+        when the Probe has not finished yet; the caller must not block.
+        Raises QueueUnavailableError when the Probe failed and
+        QueueUnsupportedError when the Worker has no `queue` capability.
+        """
+        ...

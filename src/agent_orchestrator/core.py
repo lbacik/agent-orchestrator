@@ -42,6 +42,7 @@ class InvalidSettingError(ValueError):
 
 QUEUE_REFRESH_SECONDS = 60.0
 QUEUE_STALE_SECONDS = 600.0
+PROBE_REFRESH_SECONDS = 120.0
 
 
 @dataclass
@@ -53,6 +54,15 @@ class _QueueEntry:
     read_at: datetime | None
     checked_at: datetime | None
     reason: str | None
+
+
+@dataclass
+class _ProbeInFlight:
+    """One Probe running on its own single lane."""
+
+    probe_id: str
+    worker_name: str
+    container_id: str
 
 
 @dataclass(frozen=True)
@@ -110,6 +120,9 @@ class OrchestratorCore:
         self._first_cycle_view: bool = False
         self._last_skip: dict[str, str] = {}
         self._just_started: set[str] = set()
+        self._probe_in_flight: _ProbeInFlight | None = None
+        self._probe_last_start: dict[str, datetime] = {}
+        self._probe_cursor: str | None = None
 
     def cycle(self) -> None:
         """Run one discovery round and refresh the Worker-rows view.
@@ -135,6 +148,7 @@ class OrchestratorCore:
             if container.docker_state == "running":
                 self._store.record_running(container.worker_name, now)
         self._refresh_queues(now)
+        self._pump_probes(now)
         is_first = self._cycles_completed == 0
         run_on = self._store.is_run_enabled()
         read_only = self._store.read_only
@@ -235,6 +249,13 @@ class OrchestratorCore:
                 "during this cycle."
             )
         return None
+
+    @property
+    def probe_in_flight_worker(self) -> str | None:
+        """Return the Worker a Probe is currently running for, if any."""
+        if self._probe_in_flight is None:
+            return None
+        return self._probe_in_flight.worker_name
 
     def operation_entries(self) -> list[OperationEntry]:
         """Return the persisted Operation log entries, oldest first."""
@@ -803,6 +824,216 @@ class OrchestratorCore:
                     checked_at=now,
                     reason=None,
                 )
+
+    def _log_probe(
+        self,
+        *,
+        worker_name: str,
+        reason: dict[str, Any],
+        outcome: str,
+    ) -> OperationEntry:
+        """Persist one `run` probe entry with its own operation id."""
+        return self._store.append_operation(
+            operation_id=uuid.uuid4().hex,
+            source="run",
+            worker_name=worker_name,
+            action="probe",
+            reason=reason,
+            outcome=outcome,
+            recorded_at=self._store.now(),
+        )
+
+    def _collect_probe(
+        self, worker_name: str, container_id: str, now: datetime
+    ) -> None:
+        """Poll the in-flight Probe; on completion update cache and log."""
+        probe = self._probe_in_flight
+        assert probe is not None
+        probe_id = probe.probe_id
+        try:
+            reading = self._host.poll_probe(probe_id)
+        except QueueUnsupportedError:
+            self._queue_cache[worker_name] = _QueueEntry(
+                items=None,
+                complete=True,
+                read_at=None,
+                checked_at=now,
+                reason="unsupported",
+            )
+            self._log_probe(
+                worker_name=worker_name,
+                reason={"container_id": container_id, "error": "unsupported"},
+                outcome="unsupported",
+            )
+            self._probe_in_flight = None
+            return
+        except QueueUnavailableError:
+            self._queue_cache[worker_name] = _QueueEntry(
+                items=None,
+                complete=True,
+                read_at=None,
+                checked_at=now,
+                reason="unavailable",
+            )
+            self._log_probe(
+                worker_name=worker_name,
+                reason={"container_id": container_id, "error": "unavailable"},
+                outcome="unavailable",
+            )
+            self._probe_in_flight = None
+            return
+        except Exception:
+            self._queue_cache[worker_name] = _QueueEntry(
+                items=None,
+                complete=True,
+                read_at=None,
+                checked_at=now,
+                reason="unavailable",
+            )
+            self._log_probe(
+                worker_name=worker_name,
+                reason={"container_id": container_id, "error": "unavailable"},
+                outcome="unavailable",
+            )
+            self._probe_in_flight = None
+            return
+        if reading is None:
+            return
+        self._queue_cache[worker_name] = _QueueEntry(
+            items=tuple(reading.items),
+            complete=bool(reading.complete),
+            read_at=now,
+            checked_at=now,
+            reason=None,
+        )
+        self._log_probe(
+            worker_name=worker_name,
+            reason={
+                "container_id": container_id,
+                "count": len(tuple(reading.items)),
+                "complete": bool(reading.complete),
+            },
+            outcome="counted",
+        )
+        self._probe_in_flight = None
+
+    def _pump_probes(self, now: datetime) -> None:
+        """Poll the Probe lane, then start the next round-robin Probe.
+
+        The lane holds at most one Probe at a time and never blocks
+        ``cycle()``: a Probe that has not finished simply stays in flight
+        while discovery and online Queue reads continue. Each selected
+        stopped Worker is probed at most every 2 minutes.
+        """
+        if self._probe_in_flight is not None:
+            worker_name = self._probe_in_flight.worker_name
+            container_id = self._probe_in_flight.container_id
+            self._collect_probe(worker_name, container_id, now)
+            if self._probe_in_flight is not None:
+                return
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        candidates: list[str] = []
+        containers_by_worker: dict[str, DiscoveredContainer] = {}
+        for worker_name in sorted(grouped):
+            matches = grouped[worker_name]
+            settings = self._store.get_worker(worker_name)
+            if settings is None or not settings.selected:
+                continue
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "stopped":
+                continue
+            candidates.append(worker_name)
+            containers_by_worker[worker_name] = container
+        if not candidates:
+            return
+        cursor = self._probe_cursor
+        if cursor is not None and cursor in candidates:
+            index = candidates.index(cursor)
+            ordered = candidates[index + 1 :] + candidates[: index + 1]
+        elif cursor is not None:
+            after = [name for name in candidates if name > cursor]
+            before = [name for name in candidates if name <= cursor]
+            ordered = after + before
+        else:
+            ordered = list(candidates)
+        for worker_name in ordered:
+            last = self._probe_last_start.get(worker_name)
+            if last is not None:
+                elapsed = (now - last).total_seconds()
+                if elapsed < PROBE_REFRESH_SECONDS:
+                    continue
+            container = containers_by_worker[worker_name]
+            try:
+                probe_id = self._host.start_probe(container.container_id)
+            except QueueUnsupportedError:
+                self._queue_cache[worker_name] = _QueueEntry(
+                    items=None,
+                    complete=True,
+                    read_at=None,
+                    checked_at=now,
+                    reason="unsupported",
+                )
+                self._log_probe(
+                    worker_name=worker_name,
+                    reason={
+                        "container_id": container.container_id,
+                        "error": "unsupported",
+                    },
+                    outcome="unsupported",
+                )
+                self._probe_last_start[worker_name] = now
+                self._probe_cursor = worker_name
+                return
+            except QueueUnavailableError:
+                self._queue_cache[worker_name] = _QueueEntry(
+                    items=None,
+                    complete=True,
+                    read_at=None,
+                    checked_at=now,
+                    reason="unavailable",
+                )
+                self._log_probe(
+                    worker_name=worker_name,
+                    reason={
+                        "container_id": container.container_id,
+                        "error": "unavailable",
+                    },
+                    outcome="unavailable",
+                )
+                self._probe_last_start[worker_name] = now
+                self._probe_cursor = worker_name
+                return
+            except Exception:
+                self._queue_cache[worker_name] = _QueueEntry(
+                    items=None,
+                    complete=True,
+                    read_at=None,
+                    checked_at=now,
+                    reason="unavailable",
+                )
+                self._log_probe(
+                    worker_name=worker_name,
+                    reason={
+                        "container_id": container.container_id,
+                        "error": "unavailable",
+                    },
+                    outcome="unavailable",
+                )
+                self._probe_last_start[worker_name] = now
+                self._probe_cursor = worker_name
+                return
+            self._probe_in_flight = _ProbeInFlight(
+                probe_id=probe_id,
+                worker_name=worker_name,
+                container_id=container.container_id,
+            )
+            self._probe_last_start[worker_name] = now
+            self._probe_cursor = worker_name
+            return
 
     def _queue_known(
         self, worker_name: str, container: DiscoveredContainer | None, now: datetime

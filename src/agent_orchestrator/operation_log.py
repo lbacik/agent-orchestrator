@@ -140,6 +140,24 @@ def format_entry_text(entry: OperationEntry) -> str:
         if entry.action == "docker_stop":
             return f"{when} observed Worker {worker} stopped manually ({entry.outcome})"
         return f"{when} observed Worker {worker} {entry.action} ({entry.outcome})"
+    if entry.source == "run" and entry.action == "probe":
+        container = str(reason.get("container_id", ""))
+        if entry.outcome == "counted":
+            count = reason.get("count", "?")
+            complete = reason.get("complete", True)
+            if complete:
+                return (
+                    f"{when} run probed Worker {worker}"
+                    f" (container {container}): counted {count} items (counted)"
+                )
+            return (
+                f"{when} run probed Worker {worker}"
+                f" (container {container}): counted \u2265{count} items (counted)"
+            )
+        return (
+            f"{when} run probed Worker {worker}"
+            f" (container {container}): probe {entry.outcome} ({entry.outcome})"
+        )
     if entry.source == "run":
         if entry.action == "start":
             uncovered = reason.get("uncovered", "?")

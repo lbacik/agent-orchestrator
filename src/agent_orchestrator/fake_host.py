@@ -1,6 +1,7 @@
 """Fake Host: in-memory Workers that tests can change from outside."""
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from agent_orchestrator.host import (
     DiscoveredContainer,
@@ -10,6 +11,14 @@ from agent_orchestrator.host import (
     QueueUnavailableError,
     QueueUnsupportedError,
 )
+
+
+@dataclass
+class _ProbeRecord:
+    """One started Probe that has not been polled to completion yet."""
+
+    worker_name: str
+    container_id: str
 
 
 class FakeHost:
@@ -45,6 +54,11 @@ class FakeHost:
                     items=tuple(items), complete=complete
                 )
         self._unavailable: set[str] = set(unavailable) if unavailable else set()
+        self._probe_seq: int = 0
+        self._active_probes: dict[str, _ProbeRecord] = {}
+        self.probe_start_counts: dict[str, int] = {}
+        self.max_concurrent_probes: int = 0
+        self.hold_probes: bool = False
 
     def discover(self) -> list[DiscoveredContainer]:
         """Return the current containers and record the call."""
@@ -88,7 +102,7 @@ class FakeHost:
     def set_queue_unavailable(
         self, worker_name: str, unavailable: bool = True
     ) -> None:
-        """Make the next online reads for a Worker fail or succeed."""
+        """Make the next online and Probe reads for a Worker fail or succeed."""
         if unavailable:
             self._unavailable.add(worker_name)
         else:
@@ -113,6 +127,11 @@ class FakeHost:
             else:
                 updated.append(container)
         self._containers = updated
+
+    @property
+    def active_probe_count(self) -> int:
+        """Return how many Probes are currently running on the Fake Host."""
+        return len(self._active_probes)
 
     def read_queue(self, container_id: str) -> QueueReading:
         """Read the Queue Count online for one container."""
@@ -201,3 +220,58 @@ class FakeHost:
             else:
                 updated_stop.append(container)
         self._containers = updated_stop
+
+    def start_probe(self, container_id: str) -> str:
+        """Start a Probe for one stopped container; never blocks."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise QueueUnavailableError(f"Unknown container: {container_id}.")
+        if "queue" not in target.capabilities:
+            raise QueueUnsupportedError(
+                f"Worker {target.worker_name} has no queue capability."
+            )
+        self._probe_seq += 1
+        probe_id = f"probe-{self._probe_seq}"
+        self._active_probes[probe_id] = _ProbeRecord(
+            worker_name=target.worker_name, container_id=container_id
+        )
+        self.probe_start_counts[container_id] = (
+            self.probe_start_counts.get(container_id, 0) + 1
+        )
+        if len(self._active_probes) > self.max_concurrent_probes:
+            self.max_concurrent_probes = len(self._active_probes)
+        return probe_id
+
+    def poll_probe(self, probe_id: str) -> QueueReading | None:
+        """Return a Probe's result, or None while the Probe still runs."""
+        record = self._active_probes.get(probe_id)
+        if record is None:
+            raise QueueUnavailableError(f"Unknown probe: {probe_id}.")
+        if self.hold_probes:
+            return None
+        del self._active_probes[probe_id]
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == record.container_id:
+                target = container
+                break
+        if target is None:
+            raise QueueUnavailableError(
+                f"Unknown container: {record.container_id}."
+            )
+        if "queue" not in target.capabilities:
+            raise QueueUnsupportedError(
+                f"Worker {target.worker_name} has no queue capability."
+            )
+        if target.worker_name in self._unavailable:
+            raise QueueUnavailableError(
+                f"Probe failed for Worker {target.worker_name}."
+            )
+        reading = self._queues.get(target.worker_name)
+        if reading is None:
+            return QueueReading(items=(), complete=True)
+        return reading
