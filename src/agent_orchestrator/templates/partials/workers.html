@@ -51,7 +51,7 @@
           <div class="small">{{ row.status_detail }}</div>
           <div class="small muted">Next: {{ row.status_next }}</div>
         </td>
-        <td>{% if row.docker_state == "missing" %}<button type="button" hx-post="/workers/{{ row.worker_name }}/forget" hx-target="#workers" hx-swap="outerHTML"{% if read_only %} disabled{% endif %}>Forget</button>{% endif %}</td>
+        <td>{% if row.docker_state == "missing" %}<button type="button" hx-post="/workers/{{ row.worker_name }}/forget" hx-target="#workers" hx-swap="outerHTML"{% if read_only %} disabled{% endif %}>Forget</button>{% endif %}{% if row.backoff_until %} <button type="button" hx-post="/workers/{{ row.worker_name }}/backoff/clear" hx-target="#workers" hx-swap="outerHTML"{% if read_only %} disabled{% endif %}>Clear backoff</button>{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>
