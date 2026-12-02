@@ -18,7 +18,7 @@ from fastapi.templating import Jinja2Templates
 from agent_orchestrator.core import InvalidSettingError, OrchestratorCore
 from agent_orchestrator.fake_host import FakeHost
 from agent_orchestrator.host import DiscoveredContainer
-from agent_orchestrator.state_store import StateStore
+from agent_orchestrator.state_store import READ_ONLY_MESSAGE, StateStore
 
 PACKAGE_DIR = Path(__file__).parent
 
@@ -196,12 +196,22 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             "running_count": reconciled.running_count,
             "running_unselected_count": reconciled.running_unselected_count,
             "demand_display": reconciled.demand_display,
+            "read_only": reconciled.read_only,
+            "is_volume_mounted": reconciled.is_volume_mounted,
             "operation_groups": groups,
             "error": error,
         }
 
-    def render_panel(request: Request, error: str | None = None) -> HTMLResponse:
-        return templates.TemplateResponse(request, "partials/workers.html", panel_context(error))
+    def render_panel(
+        request: Request, error: str | None = None, status_code: int = 200
+    ) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "partials/workers.html", panel_context(error), status_code=status_code
+        )
+
+    def read_only_panel(request: Request) -> HTMLResponse:
+        """Refuse an operator action on a read-only instance."""
+        return render_panel(request, error=READ_ONLY_MESSAGE, status_code=403)
 
     @app.get("/", response_class=HTMLResponse)
     def inventory_page(request: Request) -> HTMLResponse:
@@ -219,10 +229,14 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         fields = await _form_fields(request)
         try:
             reconciled.set_selected(worker_name, _parse_checkbox(fields.get("selected")))
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
@@ -231,6 +245,8 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         fields = await _form_fields(request)
         raw = fields.get("priority")
         priority = _parse_int(raw if isinstance(raw, str) else None)
@@ -239,6 +255,8 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
                 raise InvalidSettingError("Priority must be an integer from 0 to 100.")
             reconciled.set_priority(worker_name, priority)
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
@@ -247,9 +265,13 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         try:
             reconciled.forget_worker(worker_name)
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
@@ -258,6 +280,8 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         fields = await _form_fields(request)
         raw = fields.get("limit")
         limit = _parse_int(raw if isinstance(raw, str) else None)
@@ -266,6 +290,8 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
                 raise InvalidSettingError("Running limit must be an integer of 1 or more.")
             reconciled.set_running_limit(limit)
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
@@ -274,10 +300,14 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         fields = await _form_fields(request)
         try:
             reconciled.set_run_enabled(_parse_run(fields.get("run")))
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 

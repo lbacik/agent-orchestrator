@@ -75,6 +75,22 @@ button {
   color: var(--muted);
 }
 
+#workers .banner {
+  color: #7a4a00;
+  background: #fff4d6;
+  border: 1px solid #e6c46a;
+  border-radius: 4px;
+  padding: 0.4rem 0.6rem;
+}
+
+#workers .warning {
+  color: #7a4a00;
+  background: #fff8e1;
+  border: 1px solid #e6c46a;
+  border-radius: 4px;
+  padding: 0.4rem 0.6rem;
+}
+
 #workers .error {
   color: #9c1c1c;
   background: #fdecec;
@@ -140,4 +156,13 @@ tr.group th {
 
 td.status {
   max-width: 22rem;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+input:disabled {
+  opacity: 0.6;
 }
