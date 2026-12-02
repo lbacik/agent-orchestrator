@@ -106,6 +106,10 @@ class OrchestratorCore:
         self._demand_count: int | None = None
         self._demand_lower_bound: bool = False
         self._ranked_names: tuple[str, ...] = ()
+        self._cycles_completed: int = 0
+        self._first_cycle_view: bool = False
+        self._last_skip: dict[str, str] = {}
+        self._just_started: set[str] = set()
 
     def cycle(self) -> None:
         """Run one discovery round and refresh the Worker-rows view.
@@ -118,6 +122,7 @@ class OrchestratorCore:
             containers = list(self._host.discover())
         except HostError as exc:
             self._discovery_error = exc.outcome
+            self._log_docker_unreadable(exc.outcome)
             return
         self._discovery_error = None
         self._containers = containers
@@ -130,7 +135,15 @@ class OrchestratorCore:
             if container.docker_state == "running":
                 self._store.record_running(container.worker_name, now)
         self._refresh_queues(now)
+        is_first = self._cycles_completed == 0
+        run_on = self._store.is_run_enabled()
+        read_only = self._store.read_only
+        self._first_cycle_view = bool(is_first and run_on and not read_only)
+        self._just_started = set()
+        if run_on and not read_only and not is_first:
+            self._run_starts(now)
         self._rebuild()
+        self._cycles_completed += 1
 
     @property
     def discovery_error(self) -> str | None:
@@ -205,6 +218,23 @@ class OrchestratorCore:
     def ranked_worker_names(self) -> tuple[str, ...]:
         """Return the selected Worker ranking, highest first."""
         return self._ranked_names
+
+    @property
+    def run_banner(self) -> str | None:
+        """Return the RUN banner text, if one applies to the current view."""
+        if self._store.read_only:
+            return None
+        if not self._store.is_run_enabled():
+            return (
+                "RUN is stopped: nothing will be started; "
+                "the Orchestrator only observes."
+            )
+        if self._first_cycle_view:
+            return (
+                "RUN is observing after restart; nothing was started "
+                "during this cycle."
+            )
+        return None
 
     def operation_entries(self) -> list[OperationEntry]:
         """Return the persisted Operation log entries, oldest first."""
@@ -307,6 +337,7 @@ class OrchestratorCore:
         old_priority = settings.priority
         old_engine = settings.engine
         self._store.remove_worker(worker_name)
+        self._last_skip.pop(worker_name, None)
         self._log_operator(
             worker_name=worker_name,
             action="forget",
@@ -357,6 +388,280 @@ class OrchestratorCore:
             outcome=outcome,
             recorded_at=self._store.now(),
         )
+
+    def _log_run(
+        self,
+        *,
+        worker_name: str,
+        action: str,
+        reason: dict[str, Any],
+        outcome: str,
+    ) -> OperationEntry:
+        """Persist one `run` entry with its own operation id."""
+        return self._store.append_operation(
+            operation_id=uuid.uuid4().hex,
+            source="run",
+            worker_name=worker_name,
+            action=action,
+            reason=reason,
+            outcome=outcome,
+            recorded_at=self._store.now(),
+        )
+
+    def _log_docker_unreadable(self, outcome: str) -> None:
+        """Log that RUN took no action because Docker state is unreadable."""
+        if self._store.read_only:
+            return
+        if not self._store.is_run_enabled():
+            return
+        self._log_run(
+            worker_name="",
+            action="docker-unreadable",
+            reason={"outcome": outcome},
+            outcome="no-action",
+        )
+
+    def _log_skip(
+        self, worker_name: str, code: str, reason: dict[str, Any]
+    ) -> None:
+        """Log a RUN skip once per reason change for the Worker."""
+        previous = self._last_skip.get(worker_name)
+        if previous == code:
+            return
+        self._last_skip[worker_name] = code
+        merged: dict[str, Any] = {"code": code}
+        merged.update(reason)
+        self._log_run(
+            worker_name=worker_name,
+            action="skip",
+            reason=merged,
+            outcome="skipped",
+        )
+
+    def _queue_skip_code(
+        self, worker_name: str, container: DiscoveredContainer | None, now: datetime
+    ) -> str:
+        """Return `queue-unknown` or `queue-stale` for a Worker without Demand."""
+        _ = now
+        if container is not None and "queue" not in container.capabilities:
+            return "queue-unknown"
+        entry = self._queue_cache.get(worker_name)
+        if entry is None or entry.items is None or entry.read_at is None:
+            return "queue-unknown"
+        return "queue-stale"
+
+    def _run_starts(self, now: datetime) -> None:
+        """Start stopped selected Workers with Uncovered Demand into free slots.
+
+        Decisions use fresh Docker state every cycle. Docker `start`
+        operations run one at a time and each start is confirmed running
+        with a fresh discovery. Skips are logged only when the Worker's
+        skip reason changes.
+        """
+        limit = self._store.get_running_limit()
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        present = set(grouped)
+        # Ranking inputs mirror _rebuild for selected singleton Workers.
+        allocatable: list[AllocatableWorker] = []
+        queues: dict[str, set[tuple[str, int]] | None] = {}
+        for worker_name in sorted(present):
+            matches = grouped[worker_name]
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            if not settings.selected or len(matches) != 1:
+                continue
+            container = matches[0]
+            allocatable.append(
+                AllocatableWorker(
+                    worker_name=worker_name,
+                    priority=settings.priority,
+                    docker_state=container.docker_state,
+                    last_run_at=settings.last_run_at,
+                )
+            )
+            known = self._queue_known(worker_name, container, now)
+            if known is not None and known.items is not None:
+                queues[worker_name] = {
+                    (item.repository, item.number) for item in known.items
+                }
+            else:
+                queues[worker_name] = None
+        for worker_name in self._store.known_worker_names():
+            if worker_name in present:
+                continue
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            if not settings.selected:
+                continue
+            allocatable.append(
+                AllocatableWorker(
+                    worker_name=worker_name,
+                    priority=settings.priority,
+                    docker_state="stopped",
+                    last_run_at=settings.last_run_at,
+                )
+            )
+            queues[worker_name] = None
+        ranked = rank_workers(allocatable)
+        ranked_names = [worker.worker_name for worker in ranked]
+        uncovered = uncovered_by_rank(ranked_names, queues)
+        # Duplicate and missing skips for selected Workers.
+        for worker_name in sorted(present):
+            matches = grouped[worker_name]
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            if not settings.selected:
+                self._last_skip.pop(worker_name, None)
+                continue
+            if len(matches) > 1:
+                self._log_skip(worker_name, "duplicate", {"container_ids": sorted(c.container_id for c in matches)})
+        for worker_name in self._store.known_worker_names():
+            if worker_name in present:
+                continue
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            if not settings.selected:
+                self._last_skip.pop(worker_name, None)
+                continue
+            self._log_skip(worker_name, "missing", {})
+        # Clear tracking for unselected and running Workers.
+        for worker_name in sorted(present):
+            matches = grouped[worker_name]
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            if not settings.selected:
+                continue
+            if len(matches) == 1 and matches[0].docker_state == "running":
+                self._last_skip.pop(worker_name, None)
+        free = limit - sum(
+            1 for container in self._containers if container.docker_state == "running"
+        )
+        candidates: list[str] = []
+        for worker_name in ranked_names:
+            if worker_name not in present:
+                continue
+            matches = grouped[worker_name]
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "stopped":
+                continue
+            uncovered_set = uncovered.get(worker_name)
+            if uncovered_set is None:
+                code = self._queue_skip_code(worker_name, container, now)
+                detail: dict[str, Any] = {}
+                if code == "queue-stale":
+                    detail = {"reason": self._queue_reason(worker_name, container)}
+                self._log_skip(worker_name, code, detail)
+                continue
+            if len(uncovered_set) == 0:
+                self._log_skip(
+                    worker_name,
+                    "no-uncovered-demand",
+                    {"queue": len(queues[worker_name] or set())},
+                )
+                continue
+            if free <= 0:
+                self._log_skip(
+                    worker_name,
+                    "waiting-for-slot",
+                    {"uncovered": len(uncovered_set)},
+                )
+                continue
+            candidates.append(worker_name)
+        for worker_name in candidates:
+            if free <= 0:
+                uncovered_set = uncovered.get(worker_name)
+                count = len(uncovered_set) if uncovered_set is not None else 0
+                self._log_skip(
+                    worker_name, "waiting-for-slot", {"uncovered": count}
+                )
+                continue
+            matches = grouped.get(worker_name, [])
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "stopped":
+                continue
+            uncovered_set = uncovered.get(worker_name)
+            if uncovered_set is None or len(uncovered_set) == 0:
+                continue
+            known = self._queue_known(worker_name, container, now)
+            queue_count = len(known.items) if known is not None and known.items is not None else 0
+            uncovered_count = len(uncovered_set)
+            _settings = self._store.get_worker(worker_name)
+            assert _settings is not None
+            _priority = _settings.priority
+            try:
+                self._host.start(container.container_id)
+            except HostError as exc:
+                self._log_run(
+                    worker_name=worker_name,
+                    action="start",
+                    reason={
+                        "uncovered": uncovered_count,
+                        "queue": queue_count,
+                        "priority": _priority,
+                        "container_id": container.container_id,
+                        "error": exc.outcome,
+                    },
+                    outcome="failed",
+                )
+                continue
+            try:
+                fresh = list(self._host.discover())
+            except HostError as exc:
+                self._discovery_error = exc.outcome
+                self._log_docker_unreadable(exc.outcome)
+                return
+            self._discovery_error = None
+            self._containers = fresh
+            for item in self._containers:
+                self._store.ensure_worker(item.worker_name, item.engine)
+                if item.docker_state == "running":
+                    self._store.record_running(item.worker_name, self._now())
+            confirmed = any(
+                item.container_id == container.container_id
+                and item.docker_state == "running"
+                for item in self._containers
+            )
+            # Refresh grouping for the remaining candidates.
+            refreshed: dict[str, list[DiscoveredContainer]] = {}
+            for item in self._containers:
+                refreshed.setdefault(item.worker_name, []).append(item)
+            grouped = refreshed
+            present = set(grouped)
+            free = limit - sum(
+                1 for item in self._containers if item.docker_state == "running"
+            )
+            if confirmed:
+                self._last_skip.pop(worker_name, None)
+                self._just_started.add(worker_name)
+                self._log_run(
+                    worker_name=worker_name,
+                    action="start",
+                    reason={
+                        "uncovered": uncovered_count,
+                        "queue": queue_count,
+                        "priority": _priority,
+                        "container_id": container.container_id,
+                    },
+                    outcome="started",
+                )
+            else:
+                self._log_run(
+                    worker_name=worker_name,
+                    action="start",
+                    reason={
+                        "uncovered": uncovered_count,
+                        "queue": queue_count,
+                        "priority": _priority,
+                        "container_id": container.container_id,
+                    },
+                    outcome="failed",
+                )
 
     def _record_observed(self) -> None:
         """Diff this cycle's observation against the previous one."""
@@ -640,6 +945,11 @@ class OrchestratorCore:
             queue_count, queue_uncovered, queue_read_at, queue_complete, queue_reason, queue_display = self._row_queue(
                 worker_name, matches[0], now, uncovered
             )
+            override = self._run_status_override(
+                worker_name, matches[0], now, uncovered
+            )
+            if override is not None:
+                headline, detail, next_step = override
             row = WorkerRow(
                 worker_name=worker_name,
                 engine=engine,
@@ -695,6 +1005,89 @@ class OrchestratorCore:
         )
         unmanageable_rows.sort(key=lambda row: row.worker_name)
         self._rows = tuple(selected_rows + unselected_rows + unmanageable_rows)
+
+    def _run_status_override(
+        self,
+        worker_name: str,
+        container: DiscoveredContainer,
+        now: datetime,
+        uncovered: dict[str, set[tuple[str, int]] | None],
+    ) -> tuple[str, str, str] | None:
+        """Return RUN-aware status text, or None to keep the default."""
+        settings = self._store.get_worker(worker_name)
+        if settings is None or not settings.selected or settings.is_new:
+            return None
+        if not self._store.is_run_enabled():
+            return None
+        if self._store.read_only:
+            if container.docker_state == "running":
+                return (
+                    "Selected, running",
+                    "Selected for RUN.",
+                    "RUN is disabled on this read-only instance; nothing will be started or stopped.",
+                )
+            return (
+                "Selected, stopped",
+                "Selected for RUN.",
+                "RUN is disabled on this read-only instance; nothing will be started.",
+            )
+        if self._first_cycle_view:
+            if container.docker_state == "running":
+                return (
+                    "Selected, running",
+                    "Selected for RUN.",
+                    "RUN is observing after restart; nothing was started during this cycle.",
+                )
+            return (
+                "Selected, stopped",
+                "Selected for RUN.",
+                "RUN is observing after restart; nothing was started during this cycle.",
+            )
+        if container.docker_state == "running":
+            if worker_name in self._just_started:
+                count = 0
+                uncovered_set = uncovered.get(worker_name)
+                if uncovered_set is not None:
+                    count = len(uncovered_set)
+                return (
+                    "Starting",
+                    f"Started by RUN with {count} uncovered items.",
+                    "Keeps running while RUN manages it within the Running limit.",
+                )
+            return None
+        uncovered_set = uncovered.get(worker_name)
+        if uncovered_set is None:
+            code = self._queue_skip_code(worker_name, container, now)
+            if code == "queue-stale":
+                return (
+                    "Selected, stopped",
+                    "Skipped (queue-stale): Queue Count is stale; RUN needs a fresh Queue Count to start it.",
+                    "Stays stopped until its Queue Count is known.",
+                )
+            return (
+                "Selected, stopped",
+                "Skipped (queue-unknown): Queue Count is unknown; RUN needs a fresh Queue Count to start it.",
+                "Stays stopped until its Queue Count is known.",
+            )
+        if len(uncovered_set) == 0:
+            return (
+                "No Uncovered Demand",
+                "Skipped (no-uncovered-demand): No Uncovered Demand; every eligible item is covered above it.",
+                "Stays stopped until it has items nobody above it covers.",
+            )
+        free = self.running_limit - self.running_count
+        if free <= 0:
+            return (
+                "Waiting for a slot",
+                f"Has {len(uncovered_set)} uncovered items but no free slot "
+                f"(Running {self.running_count} / {self.running_limit}).",
+                "Starts when a slot frees within the Running limit.",
+            )
+        return (
+            "Starting",
+            f"Has {len(uncovered_set)} uncovered items; RUN starts it into a free slot.",
+            "Starts in a free slot within the Running limit.",
+        )
 
     def _row_queue(
         self,

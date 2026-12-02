@@ -10,6 +10,7 @@ from agent_operator_contract import client as contract_client
 from agent_orchestrator.host import (
     DiscoveredContainer,
     DockerUnreadableError,
+    HostError,
     QueueReading,
     QueueUnsupportedError,
 )
@@ -83,3 +84,41 @@ class DockerContractHost:
         """
         _ = container_id
         raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
+
+    def start(self, container_id: str) -> None:
+        """Start one stopped container with Docker `start`."""
+        import subprocess
+
+        try:
+            completed = subprocess.run(
+                [self._docker, "start", container_id],
+                capture_output=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except Exception as exc:
+            raise HostError("start-failed", f"docker start failed: {exc}") from exc
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", "replace").strip()
+            raise HostError(
+                "start-failed", f"docker start exited {completed.returncode}: {detail}"
+            )
+
+    def stop(self, container_id: str) -> None:
+        """Stop one running container with Docker `stop`."""
+        import subprocess
+
+        try:
+            completed = subprocess.run(
+                [self._docker, "stop", container_id],
+                capture_output=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except Exception as exc:
+            raise HostError("stop-failed", f"docker stop failed: {exc}") from exc
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", "replace").strip()
+            raise HostError(
+                "stop-failed", f"docker stop exited {completed.returncode}: {detail}"
+            )

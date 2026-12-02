@@ -140,6 +140,24 @@ def format_entry_text(entry: OperationEntry) -> str:
         if entry.action == "docker_stop":
             return f"{when} observed Worker {worker} stopped manually ({entry.outcome})"
         return f"{when} observed Worker {worker} {entry.action} ({entry.outcome})"
+    if entry.source == "run":
+        if entry.action == "start":
+            uncovered = reason.get("uncovered", "?")
+            queue = reason.get("queue", "?")
+            return (
+                f"{when} run started Worker {worker}"
+                f" with {uncovered} uncovered items"
+                f" (queue {queue}) ({entry.outcome})"
+            )
+        if entry.action == "skip":
+            code = str(reason.get("code", "skipped"))
+            return f"{when} run skipped Worker {worker}: {code} ({entry.outcome})"
+        if entry.action == "docker-unreadable":
+            return f"{when} run could not read Docker state: docker-unreadable ({entry.outcome})"
+        return (
+            f"{when} run {entry.action} of {worker}"
+            f" {reason} ({entry.outcome})"
+        )
     return (
         f"{when} {entry.source} {entry.action} of {worker}"
         f" {reason} ({entry.outcome})"

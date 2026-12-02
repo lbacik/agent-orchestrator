@@ -79,3 +79,20 @@ class Host(Protocol):
         QueueUnsupportedError when the container has no `queue` capability.
         """
         ...
+
+    def start(self, container_id: str) -> None:
+        """Start one stopped container.
+
+        Runs one Docker `start` at a time on the host. Raises HostError
+        with a domain outcome (e.g. ``docker-unreadable`` or
+        ``start-failed``) when the container cannot be started.
+        """
+        ...
+
+    def stop(self, container_id: str) -> None:
+        """Stop one running container with Docker `stop`.
+
+        Runs one Docker `stop` at a time on the host. Raises HostError
+        with a domain outcome when the container cannot be stopped.
+        """
+        ...

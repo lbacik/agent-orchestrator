@@ -221,6 +221,7 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         return {
             "rows": reconciled.worker_rows(),
             "run_enabled": reconciled.run_enabled,
+            "run_banner": reconciled.run_banner,
             "running_limit": reconciled.running_limit,
             "running_count": reconciled.running_count,
             "running_unselected_count": reconciled.running_unselected_count,
