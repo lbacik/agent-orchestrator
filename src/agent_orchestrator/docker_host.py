@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from agent_operator_contract import CONTRACT_MAJOR
 from agent_operator_contract import client as contract_client
 
-from agent_orchestrator.host import DiscoveredContainer, DockerUnreadableError
+from agent_orchestrator.host import (
+    DiscoveredContainer,
+    DockerUnreadableError,
+    QueueReading,
+    QueueUnsupportedError,
+)
 
 
 @dataclass(frozen=True)
@@ -69,3 +74,12 @@ class DockerContractHost:
         """
         _ = worker_name
         return QueueCount(count=None, reason="unsupported")
+
+    def read_queue(self, container_id: str) -> QueueReading:
+        """Read the Queue Count online; always unsupported on contract 1.2.
+
+        Contract 1.2 has no ``queue`` capability, so every read raises
+        QueueUnsupportedError (never zero).
+        """
+        _ = container_id
+        raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
