@@ -8,8 +8,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
+from datetime import datetime
+
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -17,7 +19,7 @@ from agent_orchestrator.core import InvalidSettingError, OrchestratorCore
 from agent_orchestrator.docker_host import DockerContractHost
 from agent_orchestrator.fake_host import FakeHost
 from agent_orchestrator.host import DiscoveredContainer
-from agent_orchestrator.state_store import StateStore
+from agent_orchestrator.state_store import READ_ONLY_MESSAGE, StateStore
 
 PACKAGE_DIR = Path(__file__).parent
 
@@ -158,6 +160,18 @@ def _state_change_forbidden(request: Request) -> HTMLResponse | None:
     return None
 
 
+def _parse_moment(raw: str) -> datetime | None:
+    """Parse an ISO datetime query param; None when it is not a datetime."""
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment
+
+
 def create_app(core: OrchestratorCore | None = None) -> FastAPI:
     """Build the web app around the given core, defaulting to demo data."""
     reconciled = create_demo_core() if core is None else core
@@ -187,17 +201,45 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
     app.mount("/static", StaticFiles(directory=PACKAGE_DIR / "static"), name="static")
 
     def panel_context(error: str | None = None) -> dict[str, object]:
+        groups = []
+        for group in reconciled.operation_groups():
+            rendered = []
+            for entry in group.entries:
+                rendered.append(
+                    {
+                        "recorded_at": entry.recorded_at.isoformat(),
+                        "operation_id": entry.operation_id,
+                        "source": entry.source,
+                        "worker_name": entry.worker_name,
+                        "action": entry.action,
+                        "reason": dict(entry.reason),
+                        "outcome": entry.outcome,
+                        "text": reconciled.operation_text(entry),
+                    }
+                )
+            groups.append({"operation_id": group.operation_id, "entries": rendered})
         return {
             "rows": reconciled.worker_rows(),
             "run_enabled": reconciled.run_enabled,
             "running_limit": reconciled.running_limit,
             "running_count": reconciled.running_count,
             "running_unselected_count": reconciled.running_unselected_count,
+            "read_only": reconciled.read_only,
+            "is_volume_mounted": reconciled.is_volume_mounted,
+            "operation_groups": groups,
             "error": error,
         }
 
-    def render_panel(request: Request, error: str | None = None) -> HTMLResponse:
-        return templates.TemplateResponse(request, "partials/workers.html", panel_context(error))
+    def render_panel(
+        request: Request, error: str | None = None, status_code: int = 200
+    ) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "partials/workers.html", panel_context(error), status_code=status_code
+        )
+
+    def read_only_panel(request: Request) -> HTMLResponse:
+        """Refuse an operator action on a read-only instance."""
+        return render_panel(request, error=READ_ONLY_MESSAGE, status_code=403)
 
     @app.get("/", response_class=HTMLResponse)
     def inventory_page(request: Request) -> HTMLResponse:
@@ -215,10 +257,14 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         fields = await _form_fields(request)
         try:
             reconciled.set_selected(worker_name, _parse_checkbox(fields.get("selected")))
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
@@ -227,6 +273,8 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         fields = await _form_fields(request)
         raw = fields.get("priority")
         priority = _parse_int(raw if isinstance(raw, str) else None)
@@ -235,6 +283,8 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
                 raise InvalidSettingError("Priority must be an integer from 0 to 100.")
             reconciled.set_priority(worker_name, priority)
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
@@ -243,9 +293,13 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         try:
             reconciled.forget_worker(worker_name)
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
@@ -254,6 +308,8 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         fields = await _form_fields(request)
         raw = fields.get("limit")
         limit = _parse_int(raw if isinstance(raw, str) else None)
@@ -262,6 +318,8 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
                 raise InvalidSettingError("Running limit must be an integer of 1 or more.")
             reconciled.set_running_limit(limit)
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
@@ -270,11 +328,30 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
         fields = await _form_fields(request)
         try:
             reconciled.set_run_enabled(_parse_run(fields.get("run")))
         except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
             return render_panel(request, error=str(exc))
         return render_panel(request)
+
+
+    @app.get("/operations/export")
+    def export_operations(request: Request) -> object:
+        """Return the machine-readable Operation log for a time window."""
+        raw_from = request.query_params.get("from")
+        raw_to = request.query_params.get("to")
+        start = _parse_moment(raw_from) if raw_from else None
+        end = _parse_moment(raw_to) if raw_to else None
+        if (raw_from and start is None) or (raw_to and end is None):
+            return JSONResponse(
+                {"detail": "Query params 'from' and 'to' must be ISO datetimes."},
+                status_code=400,
+            )
+        return JSONResponse(reconciled.export_operations(start=start, end=end))
 
     return app
