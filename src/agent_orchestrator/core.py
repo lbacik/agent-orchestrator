@@ -2,11 +2,23 @@
 
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
-from agent_orchestrator.host import DiscoveredContainer, Host
+from agent_orchestrator.allocation import (
+    AllocatableWorker,
+    demand_union,
+    rank_workers,
+    uncovered_by_rank,
+)
+from agent_orchestrator.host import (
+    DiscoveredContainer,
+    Host,
+    QueueItem,
+    QueueUnavailableError,
+    QueueUnsupportedError,
+)
 from agent_orchestrator.operation_log import (
     OperationEntry,
     OperationGroup,
@@ -27,6 +39,21 @@ class InvalidSettingError(ValueError):
     """An operator setting was invalid, unknown, or not allowed right now."""
 
 
+QUEUE_REFRESH_SECONDS = 60.0
+QUEUE_STALE_SECONDS = 600.0
+
+
+@dataclass
+class _QueueEntry:
+    """Cached online Queue Count for one Worker."""
+
+    items: tuple[QueueItem, ...] | None
+    complete: bool
+    read_at: datetime | None
+    checked_at: datetime | None
+    reason: str | None
+
+
 @dataclass(frozen=True)
 class WorkerRow:
     """One Inventory row: a Worker with its engine, Docker state and settings."""
@@ -40,6 +67,12 @@ class WorkerRow:
     status_headline: str = ""
     status_detail: str = ""
     status_next: str = ""
+    queue_count: int | None = field(default=None, compare=False)
+    queue_uncovered: int | None = field(default=None, compare=False)
+    queue_read_at: datetime | None = field(default=None, compare=False)
+    queue_complete: bool = field(default=True, compare=False)
+    queue_unknown_reason: str | None = field(default=None, compare=False)
+    queue_display: str = field(default="", compare=False)
 
 
 class OrchestratorCore:
@@ -67,6 +100,10 @@ class OrchestratorCore:
         self._containers: list[DiscoveredContainer] = []
         self._rows: tuple[WorkerRow, ...] = ()
         self._previous: dict[str, list[DiscoveredContainer]] | None = None
+        self._queue_cache: dict[str, _QueueEntry] = {}
+        self._demand_count: int | None = None
+        self._demand_lower_bound: bool = False
+        self._ranked_names: tuple[str, ...] = ()
 
     def cycle(self) -> None:
         """Run one discovery round and refresh the Worker-rows view."""
@@ -75,6 +112,11 @@ class OrchestratorCore:
             self._store.ensure_worker(container.worker_name, container.engine)
         self._record_observed()
         self._store.prune_operations()
+        now = self._now()
+        for container in self._containers:
+            if container.docker_state == "running":
+                self._store.record_running(container.worker_name, now)
+        self._refresh_queues(now)
         self._rebuild()
 
     def worker_rows(self) -> tuple[WorkerRow, ...]:
@@ -111,6 +153,30 @@ class OrchestratorCore:
             if settings is None or not settings.selected:
                 count += 1
         return count
+
+    @property
+    def demand_count(self) -> int | None:
+        """Return Demand: distinct eligible items, or None when unknown."""
+        return self._demand_count
+
+    @property
+    def demand_is_lower_bound(self) -> bool:
+        """Return True when Demand is a lower bound (an incomplete read)."""
+        return self._demand_lower_bound
+
+    @property
+    def demand_display(self) -> str:
+        """Return the control-strip Demand text."""
+        if self._demand_count is None:
+            return "unknown"
+        if self._demand_lower_bound:
+            return f"\u2265{self._demand_count}"
+        return str(self._demand_count)
+
+    @property
+    def ranked_worker_names(self) -> tuple[str, ...]:
+        """Return the selected Worker ranking, highest first."""
+        return self._ranked_names
 
     def operation_entries(self) -> list[OperationEntry]:
         """Return the persisted Operation log entries, oldest first."""
@@ -331,6 +397,97 @@ class OrchestratorCore:
         for worker_name, action, reason in pending:
             self._log_observed(operation_id, worker_name, action, reason)
 
+    def _refresh_queues(self, now: datetime) -> None:
+        """Read Queue Counts online for selected running Workers, throttled."""
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        for worker_name, matches in grouped.items():
+            settings = self._store.get_worker(worker_name)
+            if settings is None or not settings.selected:
+                continue
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "running":
+                continue
+            if "queue" not in container.capabilities:
+                self._queue_cache[worker_name] = _QueueEntry(
+                    items=None,
+                    complete=True,
+                    read_at=None,
+                    checked_at=now,
+                    reason="unsupported",
+                )
+                continue
+            entry = self._queue_cache.get(worker_name)
+            if entry is not None and entry.checked_at is not None:
+                elapsed = (now - entry.checked_at).total_seconds()
+                if elapsed < QUEUE_REFRESH_SECONDS:
+                    continue
+            try:
+                reading = self._host.read_queue(container.container_id)
+            except QueueUnsupportedError:
+                self._queue_cache[worker_name] = _QueueEntry(
+                    items=None,
+                    complete=True,
+                    read_at=None,
+                    checked_at=now,
+                    reason="unsupported",
+                )
+            except QueueUnavailableError:
+                self._queue_cache[worker_name] = _QueueEntry(
+                    items=None,
+                    complete=True,
+                    read_at=None,
+                    checked_at=now,
+                    reason="unavailable",
+                )
+            except Exception:
+                self._queue_cache[worker_name] = _QueueEntry(
+                    items=None,
+                    complete=True,
+                    read_at=None,
+                    checked_at=now,
+                    reason="unavailable",
+                )
+            else:
+                self._queue_cache[worker_name] = _QueueEntry(
+                    items=tuple(reading.items),
+                    complete=bool(reading.complete),
+                    read_at=now,
+                    checked_at=now,
+                    reason=None,
+                )
+
+    def _queue_known(
+        self, worker_name: str, container: DiscoveredContainer | None, now: datetime
+    ) -> _QueueEntry | None:
+        """Return the fresh cache entry, or None when the count is unknown."""
+        if container is not None and "queue" not in container.capabilities:
+            return None
+        entry = self._queue_cache.get(worker_name)
+        if entry is None:
+            return None
+        if entry.items is None or entry.read_at is None:
+            return None
+        age = (now - entry.read_at).total_seconds()
+        if age > QUEUE_STALE_SECONDS:
+            return None
+        return entry
+
+    def _queue_reason(
+        self, worker_name: str, container: DiscoveredContainer | None
+    ) -> str:
+        """Return why a Queue Count is unknown: unavailable, unsupported, stale."""
+        if container is not None and "queue" not in container.capabilities:
+            return "unsupported"
+        entry = self._queue_cache.get(worker_name)
+        if entry is not None and entry.reason in ("unavailable", "unsupported"):
+            assert entry.reason is not None
+            return entry.reason
+        return "stale"
+
     def _require_known(self, worker_name: str) -> None:
         if self._store.get_worker(worker_name) is None:
             raise InvalidSettingError(f"Unknown Worker: {worker_name}.")
@@ -340,6 +497,70 @@ class OrchestratorCore:
         for container in self._containers:
             grouped.setdefault(container.worker_name, []).append(container)
         present = set(grouped)
+        now = self._now()
+        # Ranking inputs for selected singleton Workers.
+        allocatable: list[AllocatableWorker] = []
+        queues: dict[str, set[tuple[str, int]] | None] = {}
+        complete_by_worker: dict[str, bool] = {}
+        for worker_name in sorted(present):
+            matches = grouped[worker_name]
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            if not settings.selected or len(matches) != 1:
+                continue
+            container = matches[0]
+            allocatable.append(
+                AllocatableWorker(
+                    worker_name=worker_name,
+                    priority=settings.priority,
+                    docker_state=container.docker_state,
+                    last_run_at=settings.last_run_at,
+                )
+            )
+            known = self._queue_known(worker_name, container, now)
+            if known is not None and known.items is not None:
+                queues[worker_name] = {
+                    (item.repository, item.number) for item in known.items
+                }
+                complete_by_worker[worker_name] = known.complete
+            else:
+                queues[worker_name] = None
+                complete_by_worker[worker_name] = True
+        # Include selected missing Workers in the ranking as stopped, never ran
+        # unless the store already knows a last run time.
+        for worker_name in self._store.known_worker_names():
+            if worker_name in present:
+                continue
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            if not settings.selected:
+                continue
+            allocatable.append(
+                AllocatableWorker(
+                    worker_name=worker_name,
+                    priority=settings.priority,
+                    docker_state="stopped",
+                    last_run_at=settings.last_run_at,
+                )
+            )
+            queues[worker_name] = None
+            complete_by_worker[worker_name] = True
+        ranked = rank_workers(allocatable)
+        ranked_names = [worker.worker_name for worker in ranked]
+        self._ranked_names = tuple(ranked_names)
+        uncovered = uncovered_by_rank(ranked_names, queues)
+        demand = demand_union(queues)
+        known_names = [name for name, items in queues.items() if items is not None]
+        if known_names:
+            self._demand_count = len(demand)
+            self._demand_lower_bound = any(
+                not complete_by_worker.get(name, True) for name in known_names
+            )
+        else:
+            selected_any = len(allocatable) > 0
+            self._demand_count = 0 if not selected_any else None
+            self._demand_lower_bound = False
+        order_index = {name: index for index, name in enumerate(ranked_names)}
         selected_rows: list[WorkerRow] = []
         unselected_rows: list[WorkerRow] = []
         unmanageable_rows: list[WorkerRow] = []
@@ -351,6 +572,7 @@ class OrchestratorCore:
             if len(matches) > 1:
                 headline = f"Duplicate Worker name: {len(matches)} containers"
                 detail = _duplicate_detail(worker_name, [c.container_id for c in matches])
+                reason = self._queue_reason(worker_name, matches[0])
                 row = WorkerRow(
                     worker_name=worker_name,
                     engine=engine,
@@ -361,6 +583,12 @@ class OrchestratorCore:
                     status_headline=headline,
                     status_detail=detail,
                     status_next="Unmanaged until only one container has this name.",
+                    queue_count=None,
+                    queue_uncovered=None,
+                    queue_read_at=None,
+                    queue_complete=True,
+                    queue_unknown_reason=reason,
+                    queue_display=f"unknown ({reason})",
                 )
                 unmanageable_rows.append(row)
                 continue
@@ -369,6 +597,9 @@ class OrchestratorCore:
                 selected=settings.selected,
                 is_new=settings.is_new,
                 run_enabled=self._store.is_run_enabled(),
+            )
+            queue_count, queue_uncovered, queue_read_at, queue_complete, queue_reason, queue_display = self._row_queue(
+                worker_name, matches[0], now, uncovered
             )
             row = WorkerRow(
                 worker_name=worker_name,
@@ -380,6 +611,12 @@ class OrchestratorCore:
                 status_headline=headline,
                 status_detail=detail,
                 status_next=next_step,
+                queue_count=queue_count,
+                queue_uncovered=queue_uncovered,
+                queue_read_at=queue_read_at,
+                queue_complete=queue_complete,
+                queue_unknown_reason=queue_reason,
+                queue_display=queue_display,
             )
             if settings.selected:
                 selected_rows.append(row)
@@ -392,6 +629,7 @@ class OrchestratorCore:
             assert settings is not None
             if not settings.selected:
                 continue
+            reason = self._queue_reason(worker_name, None)
             unmanageable_rows.append(
                 WorkerRow(
                     worker_name=worker_name,
@@ -405,11 +643,72 @@ class OrchestratorCore:
                         "Selected, but no container with this Worker name is on the host."
                     ),
                     status_next="Kept until you forget it or it comes back.",
+                    queue_count=None,
+                    queue_uncovered=None,
+                    queue_read_at=None,
+                    queue_complete=True,
+                    queue_unknown_reason=reason,
+                    queue_display=f"unknown ({reason})",
                 )
             )
-        selected_rows.sort(key=lambda row: (-row.priority, row.worker_name))
+        selected_rows.sort(
+            key=lambda row: (order_index.get(row.worker_name, 10**9), row.worker_name)
+        )
         unmanageable_rows.sort(key=lambda row: row.worker_name)
         self._rows = tuple(selected_rows + unselected_rows + unmanageable_rows)
+
+    def _row_queue(
+        self,
+        worker_name: str,
+        container: DiscoveredContainer,
+        now: datetime,
+        uncovered: dict[str, set[tuple[str, int]] | None],
+    ) -> tuple[int | None, int | None, datetime | None, bool, str | None, str]:
+        """Build the queue fields for one manageable row."""
+        known = self._queue_known(worker_name, container, now)
+        if known is None or known.items is None or known.read_at is None:
+            reason = self._queue_reason(worker_name, container)
+            return (None, None, None, True, reason, f"unknown ({reason})")
+        count = len(known.items)
+        read_at = known.read_at
+        uncovered_set = uncovered.get(worker_name)
+        if uncovered_set is None:
+            # Unselected Workers have no Uncovered Demand; show the count.
+            if known.complete:
+                return (
+                    count,
+                    None,
+                    read_at,
+                    True,
+                    None,
+                    f"{count} (read {read_at.isoformat()})",
+                )
+            return (
+                count,
+                None,
+                read_at,
+                False,
+                None,
+                f"\u2265{count} (read {read_at.isoformat()})",
+            )
+        uncovered_count = len(uncovered_set)
+        if known.complete:
+            return (
+                count,
+                uncovered_count,
+                read_at,
+                True,
+                None,
+                f"{count} \u00b7 {uncovered_count} (read {read_at.isoformat()})",
+            )
+        return (
+            count,
+            uncovered_count,
+            read_at,
+            False,
+            None,
+            f"\u2265{count} \u00b7 \u2265{uncovered_count} (read {read_at.isoformat()})",
+        )
 
     def _now(self) -> datetime:
         """Return the current time from the store's clock."""
