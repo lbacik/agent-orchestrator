@@ -1,10 +1,15 @@
 """Host port: discovery of Worker containers on the Docker host."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal, Protocol
 
 DockerState = Literal["running", "stopped"]
+
+REQUEST_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+
+ORCH_REQUEST_PREFIX = "orch-"
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,29 @@ class DiscoveredContainer:
     capabilities: tuple[str, ...] = ("queue",)
     exit_code: int | None = None
     exit_error: str | None = None
+
+
+@dataclass(frozen=True)
+class StatusCommand:
+    """One committed operator command in `recent_commands` (newest first)."""
+
+    kind: str
+    request_id: str
+    acknowledgement: str
+    created_at: datetime
+    repository: str = ""
+    arguments: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WorkerStatus:
+    """Contract status snapshot for one Worker used by Drain rotation."""
+
+    intake: str = "open"
+    instance_state: str = "idle"
+    has_attempt: bool = False
+    pending_stop: str | None = None
+    recent_commands: tuple[StatusCommand, ...] = ()
 
 
 class HostError(Exception):
@@ -133,5 +161,35 @@ class Host(Protocol):
         when the Probe has not finished yet; the caller must not block.
         Raises QueueUnavailableError when the Probe failed and
         QueueUnsupportedError when the Worker has no `queue` capability.
+        """
+        ...
+
+    def request_stop(
+        self, container_id: str, request_id: str, expect_repo: str
+    ) -> None:
+        """Close one Worker's Intake with the contract `stop` (Drain start).
+
+        Sends the operator contract `stop` with the given request id (an
+        `orch-` id when sent by RUN, matching the contract pattern) and
+        `--expect-repo`. Never stops the container itself; the current
+        Attempt always finishes first.
+        """
+        ...
+
+    def request_resume(
+        self, container_id: str, request_id: str, expect_repo: str
+    ) -> None:
+        """Reopen one Worker's Intake with the contract `resume`.
+
+        Sends the operator contract `resume` with the given request id and
+        `--expect-repo`. RUN sends it only when RUN itself closed the Intake.
+        """
+        ...
+
+    def read_status(self, container_id: str) -> WorkerStatus:
+        """Return the contract status snapshot for one container.
+
+        Reports Intake state, `instance.state`, whether an Attempt is active,
+        the pending stop request and `recent_commands` (newest 20 first).
         """
         ...

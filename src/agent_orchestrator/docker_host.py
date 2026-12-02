@@ -13,6 +13,7 @@ from agent_orchestrator.host import (
     HostError,
     QueueReading,
     QueueUnsupportedError,
+    WorkerStatus,
 )
 
 
@@ -70,8 +71,8 @@ class DockerContractHost:
     def queue_count(self, worker_name: str) -> QueueCount:
         """Return the Queue Count as unknown: ``queue list`` is unsupported.
 
-        Contract 1.2 has no ``queue`` capability, so every Queue Count is
-        unknown with reason ``unsupported`` (never zero).
+        Contract 1.2 has no ``queue`` capability, so every Queue Count
+        is unknown with reason ``unsupported`` (never zero).
         """
         _ = worker_name
         return QueueCount(count=None, reason="unsupported")
@@ -181,3 +182,32 @@ class DockerContractHost:
         """Poll a Probe; always unsupported on contract 1.2."""
         _ = probe_id
         raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
+
+    def request_stop(
+        self, container_id: str, request_id: str, expect_repo: str
+    ) -> None:
+        """Close Intake with the contract `stop` (Drain start)."""
+        _ = container_id
+        _ = request_id
+        _ = expect_repo
+        raise HostError(
+            "stop-failed", "Contract stop is not supported on contract 1.2."
+        )
+
+    def request_resume(
+        self, container_id: str, request_id: str, expect_repo: str
+    ) -> None:
+        """Reopen Intake with the contract `resume`."""
+        _ = container_id
+        _ = request_id
+        _ = expect_repo
+        raise HostError(
+            "resume-failed", "Contract resume is not supported on contract 1.2."
+        )
+
+    def read_status(self, container_id: str) -> WorkerStatus:
+        """Return contract status; unsupported on contract 1.2."""
+        _ = container_id
+        raise HostError(
+            "status-failed", "Contract status is not supported on contract 1.2."
+        )

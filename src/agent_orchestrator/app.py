@@ -226,6 +226,15 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             "running_count": reconciled.running_count,
             "running_unselected_count": reconciled.running_unselected_count,
             "demand_display": reconciled.demand_display,
+            "drains": [
+                {
+                    "victim": view.victim,
+                    "successor": view.successor,
+                    "started_at": view.started_at.isoformat(),
+                    "operation_id": view.operation_id,
+                }
+                for view in reconciled.drain_views
+            ],
             "read_only": reconciled.read_only,
             "is_volume_mounted": reconciled.is_volume_mounted,
             "operation_groups": groups,

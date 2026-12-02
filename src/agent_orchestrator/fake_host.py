@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from agent_orchestrator.host import (
     DiscoveredContainer,
@@ -10,6 +11,8 @@ from agent_orchestrator.host import (
     QueueReading,
     QueueUnavailableError,
     QueueUnsupportedError,
+    StatusCommand,
+    WorkerStatus,
 )
 
 
@@ -68,6 +71,46 @@ class FakeHost:
         self.probe_start_counts: dict[str, int] = {}
         self.max_concurrent_probes: int = 0
         self.hold_probes: bool = False
+        # Drain rotation state per Worker name.
+        self._intakes: dict[str, str] = {}
+        self._instance_states: dict[str, str] = {}
+        self._attempts: dict[str, str | None] = {}
+        self._recent: dict[str, list[StatusCommand]] = {}
+        self._pending_stop: dict[str, str | None] = {}
+        self._command_seq: int = 0
+        # Contract + status call history.
+        self.contract_stop_calls: list[tuple[str, str, str]] = []
+        self.contract_resume_calls: list[tuple[str, str, str]] = []
+        self.status_reads: list[str] = []
+        self.call_order: list[tuple[str, ...]] = []
+        self.fail_contract_stop: set[str] = set()
+        self.fail_contract_resume: set[str] = set()
+        # Serialized Docker tracking.
+        self._docker_active: int = 0
+        self.max_concurrent_docker: int = 0
+        self.docker_ops: list[tuple[str, str]] = []
+        for container in self._containers:
+            self._ensure_drain_state(
+                container.worker_name, container.docker_state
+            )
+
+    def _ensure_drain_state(
+        self, worker_name: str, docker_state: str = "stopped"
+    ) -> None:
+        """Create default Intake/Attempt/recent state for a Worker."""
+        if worker_name not in self._intakes:
+            self._intakes[worker_name] = "open"
+        if worker_name not in self._instance_states:
+            if docker_state == "running":
+                self._instance_states[worker_name] = "idle"
+            else:
+                self._instance_states[worker_name] = "stopped"
+        if worker_name not in self._attempts:
+            self._attempts[worker_name] = None
+        if worker_name not in self._recent:
+            self._recent[worker_name] = []
+        if worker_name not in self._pending_stop:
+            self._pending_stop[worker_name] = None
 
     def discover(self) -> list[DiscoveredContainer]:
         """Return the current containers and record the call."""
@@ -105,6 +148,7 @@ class FakeHost:
     def add_container(self, container: DiscoveredContainer) -> None:
         """Make discovery find one more container."""
         self._containers.append(container)
+        self._ensure_drain_state(container.worker_name, container.docker_state)
 
     def remove_container(self, container_id: str) -> None:
         """Make discovery stop finding the container with this id."""
@@ -271,6 +315,17 @@ class FakeHost:
                 updated_exit.append(container)
         self._containers = updated_exit
 
+    def _docker_enter(self, kind: str, container_id: str) -> None:
+        """Record Docker op entry and track serialization."""
+        self._docker_active += 1
+        if self._docker_active > self.max_concurrent_docker:
+            self.max_concurrent_docker = self._docker_active
+        self.docker_ops.append((kind, container_id))
+
+    def _docker_exit(self) -> None:
+        """Record Docker op exit."""
+        self._docker_active -= 1
+
     def start(self, container_id: str) -> None:
         """Start one stopped container; records the call for safety checks."""
         target: DiscoveredContainer | None = None
@@ -281,36 +336,49 @@ class FakeHost:
         worker_name = target.worker_name if target is not None else ""
         self.start_calls.append(container_id)
         self.calls.append(("start", container_id))
+        self.call_order.append(("docker-start", container_id))
         self.start_workers.append(worker_name)
-        if container_id in self.fail_start:
-            raise HostError(
-                "start-failed",
-                self.fail_start_errors.get(
-                    container_id, f"Fake start failed: {container_id}."
-                ),
-                exit_code=self.fail_start_exit_codes.get(container_id, 1),
-            )
-        if target is None:
-            raise HostError(
-                "start-failed", f"Unknown container: {container_id}.", exit_code=1
-            )
-        updated: list[DiscoveredContainer] = []
-        for container in self._containers:
-            if container.container_id == container_id:
-                updated.append(
-                    DiscoveredContainer(
-                        container_id=container.container_id,
-                        worker_name=container.worker_name,
-                        engine=container.engine,
-                        docker_state="running",
-                        capabilities=container.capabilities,
-                    )
+        self._docker_enter("start", container_id)
+        try:
+            if container_id in self.fail_start:
+                raise HostError(
+                    "start-failed",
+                    self.fail_start_errors.get(
+                        container_id, f"Fake start failed: {container_id}."
+                    ),
+                    exit_code=self.fail_start_exit_codes.get(container_id, 1),
                 )
-            else:
-                updated.append(container)
-        self._containers = updated
-        if container_id in self.crash_after_start:
-            self._crash_pending[container_id] = 1
+            if target is None:
+                raise HostError(
+                    "start-failed", f"Unknown container: {container_id}.", exit_code=1
+                )
+            updated: list[DiscoveredContainer] = []
+            for container in self._containers:
+                if container.container_id == container_id:
+                    updated.append(
+                        DiscoveredContainer(
+                            container_id=container.container_id,
+                            worker_name=container.worker_name,
+                            engine=container.engine,
+                            docker_state="running",
+                            capabilities=container.capabilities,
+                        )
+                    )
+                else:
+                    updated.append(container)
+            self._containers = updated
+            if container_id in self.crash_after_start:
+                self._crash_pending[container_id] = 1
+            if worker_name:
+                self._ensure_drain_state(worker_name, "running")
+                # A started Worker keeps its Intake; a closed Intake stays
+                # paused until RUN resumes it, otherwise it goes idle.
+                if self._intakes.get(worker_name) == "closed":
+                    self._instance_states[worker_name] = "paused"
+                else:
+                    self._instance_states[worker_name] = "idle"
+        finally:
+            self._docker_exit()
 
     def negotiate(self, container_id: str) -> None:
         """Check contract negotiation; fail for `incompatible` Workers."""
@@ -343,27 +411,300 @@ class FakeHost:
         worker_name = target.worker_name if target is not None else ""
         self.stop_calls.append(container_id)
         self.calls.append(("stop", container_id))
+        self.call_order.append(("docker-stop", container_id))
         self.stop_workers.append(worker_name)
-        if container_id in self.fail_stop:
-            raise HostError("stop-failed", f"Fake stop failed: {container_id}.")
-        if target is None:
-            raise HostError("stop-failed", f"Unknown container: {container_id}.")
-        updated_stop: list[DiscoveredContainer] = []
+        self._docker_enter("stop", container_id)
+        try:
+            if container_id in self.fail_stop:
+                raise HostError(
+                    "stop-failed", f"Fake stop failed: {container_id}."
+                )
+            if target is None:
+                raise HostError(
+                    "stop-failed", f"Unknown container: {container_id}."
+                )
+            updated_stop: list[DiscoveredContainer] = []
+            for container in self._containers:
+                if container.container_id == container_id:
+                    updated_stop.append(
+                        DiscoveredContainer(
+                            container_id=container.container_id,
+                            worker_name=container.worker_name,
+                            engine=container.engine,
+                            docker_state="stopped",
+                            capabilities=container.capabilities,
+                        )
+                    )
+                else:
+                    updated_stop.append(container)
+            self._containers = updated_stop
+            self._crash_pending.pop(container_id, None)
+            if worker_name:
+                self._ensure_drain_state(worker_name, "stopped")
+                self._instance_states[worker_name] = "stopped"
+        finally:
+            self._docker_exit()
+
+    # Drain rotation: Intake, Attempt and recent_commands.
+
+    def _now(self) -> datetime:
+        """Return the current time for `created_at` stamps."""
+        return datetime.now(timezone.utc)
+
+    def _record_command(
+        self,
+        worker_name: str,
+        kind: str,
+        request_id: str,
+        acknowledgement: str,
+        expect_repo: str = "",
+    ) -> StatusCommand:
+        """Append one command to a Worker's `recent_commands` (newest 20)."""
+        self._command_seq += 1
+        command = StatusCommand(
+            kind=kind,
+            request_id=request_id,
+            acknowledgement=acknowledgement,
+            created_at=self._now(),
+            repository=expect_repo,
+            arguments={},
+        )
+        history = self._recent.setdefault(worker_name, [])
+        history.insert(0, command)
+        del history[20:]
+        return command
+
+    def _update_recorded(
+        self,
+        worker_name: str,
+        request_id: str,
+        acknowledgement: str,
+    ) -> None:
+        """Update the acknowledgement of a recorded command."""
+        history = self._recent.get(worker_name, [])
+        for index, command in enumerate(history):
+            if command.request_id == request_id:
+                history[index] = StatusCommand(
+                    kind=command.kind,
+                    request_id=command.request_id,
+                    acknowledgement=acknowledgement,
+                    created_at=command.created_at,
+                    repository=command.repository,
+                    arguments=dict(command.arguments),
+                )
+                break
+
+    def request_stop(
+        self, container_id: str, request_id: str, expect_repo: str
+    ) -> None:
+        """Close Intake with contract `stop`; drain until paused with no Attempt."""
+        target: DiscoveredContainer | None = None
         for container in self._containers:
             if container.container_id == container_id:
-                updated_stop.append(
-                    DiscoveredContainer(
-                        container_id=container.container_id,
-                        worker_name=container.worker_name,
-                        engine=container.engine,
-                        docker_state="stopped",
-                        capabilities=container.capabilities,
-                    )
+                target = container
+                break
+        worker_name = target.worker_name if target is not None else ""
+        self.contract_stop_calls.append((container_id, request_id, expect_repo))
+        self.calls.append(("contract-stop", container_id))
+        self.call_order.append(("stop", container_id, request_id, expect_repo))
+        if container_id in self.fail_contract_stop:
+            raise HostError(
+                "stop-failed", f"Fake contract stop failed: {container_id}."
+            )
+        if target is None:
+            raise HostError(
+                "stop-failed", f"Unknown container: {container_id}."
+            )
+        if not expect_repo:
+            raise HostError("stop-failed", "Missing --expect-repo.")
+        self._ensure_drain_state(worker_name, target.docker_state)
+        if self._attempts.get(worker_name) is None:
+            self._record_command(
+                worker_name, "stop", request_id, "completed", expect_repo
+            )
+            self._intakes[worker_name] = "closed"
+            self._instance_states[worker_name] = "paused"
+            self._pending_stop[worker_name] = None
+        else:
+            self._record_command(
+                worker_name, "stop", request_id, "accepted", expect_repo
+            )
+            self._intakes[worker_name] = "closed"
+            self._instance_states[worker_name] = "draining"
+            self._pending_stop[worker_name] = request_id
+
+    def request_resume(
+        self, container_id: str, request_id: str, expect_repo: str
+    ) -> None:
+        """Reopen Intake with contract `resume`."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        worker_name = target.worker_name if target is not None else ""
+        self.contract_resume_calls.append((container_id, request_id, expect_repo))
+        self.calls.append(("contract-resume", container_id))
+        self.call_order.append(("resume", container_id, request_id, expect_repo))
+        if container_id in self.fail_contract_resume:
+            raise HostError(
+                "resume-failed", f"Fake contract resume failed: {container_id}."
+            )
+        if target is None:
+            raise HostError(
+                "resume-failed", f"Unknown container: {container_id}."
+            )
+        if not expect_repo:
+            raise HostError("resume-failed", "Missing --expect-repo.")
+        self._ensure_drain_state(worker_name, target.docker_state)
+        self._record_command(
+            worker_name, "resume", request_id, "completed", expect_repo
+        )
+        self._intakes[worker_name] = "open"
+        self._pending_stop[worker_name] = None
+        if target.docker_state == "running":
+            self._instance_states[worker_name] = "idle"
+        else:
+            self._instance_states[worker_name] = "stopped"
+
+    def read_status(self, container_id: str) -> WorkerStatus:
+        """Return Intake, instance state, Attempt and newest-20 commands."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise QueueUnavailableError(f"Unknown container: {container_id}.")
+        worker_name = target.worker_name
+        self._ensure_drain_state(worker_name, target.docker_state)
+        self.status_reads.append(container_id)
+        self.calls.append(("status", container_id))
+        self.call_order.append(("status", container_id))
+        attempt = self._attempts.get(worker_name)
+        return WorkerStatus(
+            intake=self._intakes.get(worker_name, "open"),
+            instance_state=self._instance_states.get(worker_name, "idle"),
+            has_attempt=attempt is not None,
+            pending_stop=self._pending_stop.get(worker_name),
+            recent_commands=tuple(self._recent.get(worker_name, [])[:20]),
+        )
+
+    # Test helpers for Intake, Attempt and recent_commands.
+
+    def get_intake(self, worker_name: str) -> str:
+        """Return the Intake state (`open` or `closed`) for a Worker."""
+        self._ensure_drain_state(worker_name)
+        return self._intakes[worker_name]
+
+    @property
+    def intakes(self) -> dict[str, str]:
+        """Return the Intake state by Worker name."""
+        return dict(self._intakes)
+
+    def set_intake(self, worker_name: str, state: str) -> None:
+        """Set Intake state directly, simulating an external change."""
+        self._ensure_drain_state(worker_name)
+        self._intakes[worker_name] = state
+
+    def get_instance_state(self, worker_name: str) -> str:
+        """Return the `instance.state` for a Worker."""
+        self._ensure_drain_state(worker_name)
+        return self._instance_states[worker_name]
+
+    def set_instance_state(self, worker_name: str, state: str) -> None:
+        """Set `instance.state` directly, simulating the engine."""
+        self._ensure_drain_state(worker_name)
+        self._instance_states[worker_name] = state
+
+    def get_pending_stop(self, worker_name: str) -> str | None:
+        """Return the pending stop request id, if a Drain is waiting."""
+        self._ensure_drain_state(worker_name)
+        return self._pending_stop.get(worker_name)
+
+    @property
+    def pending_stops(self) -> dict[str, str | None]:
+        """Return the pending stop request id by Worker name."""
+        return dict(self._pending_stop)
+
+    def get_attempt(self, worker_name: str) -> str | None:
+        """Return the active Attempt id, or None when idle."""
+        self._ensure_drain_state(worker_name)
+        return self._attempts.get(worker_name)
+
+    @property
+    def attempts(self) -> dict[str, str | None]:
+        """Return the active Attempt id by Worker name."""
+        return dict(self._attempts)
+
+    def start_attempt(self, worker_name: str, attempt_id: str = "att-1") -> None:
+        """Simulate a Worker picking up an Attempt."""
+        self._ensure_drain_state(worker_name)
+        self._attempts[worker_name] = attempt_id
+        if self._instance_states.get(worker_name) in (None, "idle", "stopped"):
+            for container in self._containers:
+                if container.worker_name == worker_name:
+                    if container.docker_state == "running":
+                        self._instance_states[worker_name] = "active"
+                    break
+
+    def set_attempt(self, worker_name: str, attempt_id: str | None) -> None:
+        """Set the active Attempt directly."""
+        self._ensure_drain_state(worker_name)
+        self._attempts[worker_name] = attempt_id
+
+    def complete_attempt(self, worker_name: str) -> None:
+        """Simulate a Worker's active Attempt finishing.
+
+        When a contract `stop` is pending, completing the Attempt finishes
+        the Drain: the stop is acknowledged `completed` and the instance
+        reaches `paused` with no current Attempt.
+        """
+        self._ensure_drain_state(worker_name)
+        self._attempts[worker_name] = None
+        pending = self._pending_stop.get(worker_name)
+        if pending is not None:
+            self._update_recorded(worker_name, pending, "completed")
+            self._pending_stop[worker_name] = None
+            self._instance_states[worker_name] = "paused"
+
+    def complete_drain(self, worker_name: str) -> None:
+        """Finish a pending Drain immediately, for tests without Attempts."""
+        self.complete_attempt(worker_name)
+        self._ensure_drain_state(worker_name)
+        history = self._recent.get(worker_name, [])
+        for command in history:
+            if command.kind == "stop":
+                self._update_recorded(
+                    worker_name, command.request_id, "completed"
                 )
-            else:
-                updated_stop.append(container)
-        self._containers = updated_stop
-        self._crash_pending.pop(container_id, None)
+                break
+        self._intakes[worker_name] = "closed"
+        self._pending_stop[worker_name] = None
+        self._instance_states[worker_name] = "paused"
+
+    def recent_commands(self, worker_name: str) -> tuple[StatusCommand, ...]:
+        """Return `recent_commands` newest first (at most 20)."""
+        self._ensure_drain_state(worker_name)
+        return tuple(self._recent.get(worker_name, [])[:20])
+
+    def external_stop_command(
+        self, worker_name: str, request_id: str = "ext-1"
+    ) -> None:
+        """Record an externally sent `stop` (no `orch-` prefix)."""
+        self._ensure_drain_state(worker_name)
+        self._record_command(worker_name, "stop", request_id, "completed", "ext/repo")
+        self._intakes[worker_name] = "closed"
+
+    def external_resume_command(
+        self, worker_name: str, request_id: str = "ext-2"
+    ) -> None:
+        """Record an externally sent `resume` (no `orch-` prefix)."""
+        self._ensure_drain_state(worker_name)
+        self._record_command(
+            worker_name, "resume", request_id, "completed", "ext/repo"
+        )
+        self._intakes[worker_name] = "open"
 
     def start_probe(self, container_id: str) -> str:
         """Start a Probe for one stopped container; never blocks."""
