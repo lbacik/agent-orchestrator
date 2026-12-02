@@ -1,5 +1,6 @@
 <div id="workers" hx-get="/workers" hx-trigger="every 2s" hx-swap="outerHTML">
   {% if read_only %}<p class="banner" role="alert">Read-only: another Orchestrator holds the state lock for this state directory. Controls are disabled.</p>{% endif %}
+  {% if run_banner %}<p class="banner" role="status">{{ run_banner }}</p>{% endif %}
   {% if not is_volume_mounted %}<p class="warning" role="alert">Warning: the state directory is not a mounted volume. Settings will be lost on restart.</p>{% endif %}
   <section class="control-strip">
     {% if run_enabled %}
