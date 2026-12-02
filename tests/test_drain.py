@@ -146,16 +146,24 @@ def test_rotation_call_order_and_shared_operation_id() -> None:
     core.cycle()
 
     order = [entry[0] for entry in host.call_order]
-    assert order[0] == "stop"
-    stop_entry = host.call_order[0]
+    assert "stop" in order
+    first_stop = order.index("stop")
+    stop_entry = host.call_order[first_stop]
     assert stop_entry[1] == "c-low"
     assert str(stop_entry[2]).startswith("orch-")
     assert str(stop_entry[3]) != ""
     assert "status" in order
     assert "docker-stop" in order
     assert "docker-start" in order
-    assert order.index("stop") < order.index("status")
-    assert order.index("status") < order.index("docker-stop")
+    assert first_stop < order.index("docker-stop")
+    assert first_stop < order.index("docker-start")
+    statuses_after_stop = [
+        index
+        for index, kind in enumerate(order)
+        if kind == "status" and index > first_stop
+    ]
+    assert statuses_after_stop != []
+    assert min(statuses_after_stop) < order.index("docker-stop")
     assert order.index("docker-stop") < order.index("docker-start")
 
     groups = core.operation_groups()
@@ -200,7 +208,7 @@ def test_resume_only_when_run_closed_intake() -> None:
     ]
     assert len(resumed) == 1
 
-    # Externally closed Intake: no resume.
+    # Externally closed Intake is a Hold: no start and no resume.
     host2 = FakeHost([running("low"), running("high")])
     host2.set_queue_items("high", [QueueItem("org/repo", 9)])
     host2.set_queue_items("low", [QueueItem("org/repo", 9)])
@@ -215,8 +223,22 @@ def test_resume_only_when_run_closed_intake() -> None:
     host2.external_stop_command("high", "ext-holder")
     core2.cycle()
     core2.cycle()
-    assert "c-high" in host2.start_calls
+    assert "c-high" not in host2.start_calls
     assert host2.contract_resume_calls == []
+    hold_skips = [
+        e
+        for e in core2.operation_entries()
+        if e.action == "skip" and e.reason.get("code") == "hold"
+    ]
+    assert hold_skips != []
+    rows2 = {row.worker_name: row for row in core2.worker_rows()}
+    assert rows2["high"].status_headline == "Hold"
+    hold_observed = [
+        e
+        for e in core2.operation_entries()
+        if e.source == "observed" and e.action == "hold"
+    ]
+    assert hold_observed != []
 
 
 def test_table_and_strip_show_drains_in_progress() -> None:

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from agent_orchestrator.host import (
+    AttemptSummary,
     DiscoveredContainer,
     HostError,
     QueueItem,
@@ -77,6 +78,10 @@ class FakeHost:
         self._attempts: dict[str, str | None] = {}
         self._recent: dict[str, list[StatusCommand]] = {}
         self._pending_stop: dict[str, str | None] = {}
+        self._retained: dict[str, bool] = {}
+        self._offline_attempts: dict[str, list[AttemptSummary]] = {}
+        self.fail_offline_attempts: set[str] = set()
+        self.attempt_reads: list[str] = []
         self._command_seq: int = 0
         # Contract + status call history.
         self.contract_stop_calls: list[tuple[str, str, str]] = []
@@ -85,6 +90,8 @@ class FakeHost:
         self.call_order: list[tuple[str, ...]] = []
         self.fail_contract_stop: set[str] = set()
         self.fail_contract_resume: set[str] = set()
+        self.ambiguous_stop: set[str] = set()
+        self.ambiguous_resume: set[str] = set()
         # Serialized Docker tracking.
         self._docker_active: int = 0
         self.max_concurrent_docker: int = 0
@@ -111,6 +118,10 @@ class FakeHost:
             self._recent[worker_name] = []
         if worker_name not in self._pending_stop:
             self._pending_stop[worker_name] = None
+        if worker_name not in self._retained:
+            self._retained[worker_name] = False
+        if worker_name not in self._offline_attempts:
+            self._offline_attempts[worker_name] = []
 
     def discover(self) -> list[DiscoveredContainer]:
         """Return the current containers and record the call."""
@@ -518,6 +529,9 @@ class FakeHost:
         if not expect_repo:
             raise HostError("stop-failed", "Missing --expect-repo.")
         self._ensure_drain_state(worker_name, target.docker_state)
+        for existing in self._recent.get(worker_name, []):
+            if existing.request_id == request_id:
+                return
         if self._attempts.get(worker_name) is None:
             self._record_command(
                 worker_name, "stop", request_id, "completed", expect_repo
@@ -532,6 +546,10 @@ class FakeHost:
             self._intakes[worker_name] = "closed"
             self._instance_states[worker_name] = "draining"
             self._pending_stop[worker_name] = request_id
+        if container_id in self.ambiguous_stop:
+            raise HostError(
+                "stop-ambiguous", f"Fake contract stop ambiguous: {container_id}."
+            )
 
     def request_resume(
         self, container_id: str, request_id: str, expect_repo: str
@@ -557,6 +575,9 @@ class FakeHost:
         if not expect_repo:
             raise HostError("resume-failed", "Missing --expect-repo.")
         self._ensure_drain_state(worker_name, target.docker_state)
+        for existing in self._recent.get(worker_name, []):
+            if existing.request_id == request_id:
+                return
         # Engine-specific answer on an already open Intake: simple-coding-agent
         # answers `rejected` (nothing stored), coding-agent answers `completed`.
         # Both count as success for RUN; the core treats `rejected` with an
@@ -587,6 +608,11 @@ class FakeHost:
             self._instance_states[worker_name] = "idle"
         else:
             self._instance_states[worker_name] = "stopped"
+        if container_id in self.ambiguous_resume:
+            raise HostError(
+                "resume-ambiguous",
+                f"Fake contract resume ambiguous: {container_id}.",
+            )
 
     def read_status(self, container_id: str) -> WorkerStatus:
         """Return Intake, instance state, Attempt and newest-20 commands."""
@@ -609,7 +635,25 @@ class FakeHost:
             has_attempt=attempt is not None,
             pending_stop=self._pending_stop.get(worker_name),
             recent_commands=tuple(self._recent.get(worker_name, [])[:20]),
+            has_retained_attempt=bool(self._retained.get(worker_name, False)),
         )
+
+    def read_command(self, container_id: str, request_id: str) -> StatusCommand:
+        """Fetch one recorded command by request id."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "rejected", f"Unknown container: {container_id}."
+            )
+        self._ensure_drain_state(target.worker_name, target.docker_state)
+        for command in self._recent.get(target.worker_name, []):
+            if command.request_id == request_id:
+                return command
+        raise HostError("rejected", f"Unknown command: {request_id}.")
 
     # Test helpers for Intake, Attempt and recent_commands.
 
@@ -726,6 +770,152 @@ class FakeHost:
             worker_name, "resume", request_id, "completed", "ext/repo"
         )
         self._intakes[worker_name] = "open"
+
+    def read_attempts_offline(
+        self, container_id: str
+    ) -> tuple[AttemptSummary, ...]:
+        """Return an Offline Read of `attempts list` for one container."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "attempts-failed", f"Unknown container: {container_id}."
+            )
+        worker_name = target.worker_name
+        self._ensure_drain_state(worker_name, target.docker_state)
+        self.attempt_reads.append(container_id)
+        self.calls.append(("attempts", container_id))
+        self.call_order.append(("attempts", container_id))
+        if container_id in self.fail_offline_attempts:
+            raise HostError(
+                "attempts-failed",
+                f"Fake offline attempts failed: {container_id}.",
+            )
+        return tuple(self._offline_attempts.get(worker_name, ()))
+
+    def read_attempts(
+        self, container_id: str
+    ) -> tuple[AttemptSummary, ...]:
+        """Alias for the Offline Read of `attempts list`."""
+        return self.read_attempts_offline(container_id)
+
+    def list_attempts(
+        self, container_id: str
+    ) -> tuple[AttemptSummary, ...]:
+        """Alias for the Offline Read of `attempts list`."""
+        return self.read_attempts_offline(container_id)
+
+    def set_attempts_list(
+        self,
+        worker_name: str,
+        attempts: Sequence[AttemptSummary | tuple[str, bool] | dict[str, object]],
+    ) -> None:
+        """Set the Offline Read `attempts list` for a Worker (newest first)."""
+        self._ensure_drain_state(worker_name)
+        normalised: list[AttemptSummary] = []
+        for item in attempts:
+            if isinstance(item, AttemptSummary):
+                normalised.append(item)
+            elif isinstance(item, tuple):
+                attempt_id, finished = item
+                normalised.append(
+                    AttemptSummary(
+                        attempt_id=str(attempt_id), finished=bool(finished)
+                    )
+                )
+            elif isinstance(item, dict):
+                attempt_id_raw = item.get("attempt_id", "att-1")
+                finished_raw = item.get("finished", True)
+                attention_raw = item.get("attention_required", False)
+                normalised.append(
+                    AttemptSummary(
+                        attempt_id=str(attempt_id_raw),
+                        finished=bool(finished_raw),
+                        attention_required=bool(attention_raw),
+                    )
+                )
+            else:
+                raise ValueError(f"Unsupported attempt entry: {item!r}.")
+        self._offline_attempts[worker_name] = normalised
+
+    def set_offline_attempts(
+        self,
+        worker_name: str,
+        attempts: Sequence[AttemptSummary | tuple[str, bool] | dict[str, object]],
+    ) -> None:
+        """Alias for setting the Offline Read `attempts list`."""
+        self.set_attempts_list(worker_name, attempts)
+
+    def set_attempts(
+        self,
+        worker_name: str,
+        attempts: Sequence[AttemptSummary | tuple[str, bool] | dict[str, object]],
+    ) -> None:
+        """Alias for setting the Offline Read `attempts list`."""
+        self.set_attempts_list(worker_name, attempts)
+
+    def add_attempt(
+        self,
+        worker_name: str,
+        attempt_id: str = "att-1",
+        finished: bool = False,
+        attention_required: bool = False,
+    ) -> None:
+        """Append one entry to the Offline Read `attempts list`."""
+        self._ensure_drain_state(worker_name)
+        current = list(self._offline_attempts.get(worker_name, []))
+        current.insert(
+            0,
+            AttemptSummary(
+                attempt_id=attempt_id,
+                finished=finished,
+                attention_required=attention_required,
+            ),
+        )
+        self._offline_attempts[worker_name] = current
+
+    def set_unfinished_attempt(
+        self, worker_name: str, attempt_id: str = "att-1"
+    ) -> None:
+        """Record a stopped Worker with an unfinished Attempt (Offline Read)."""
+        self.set_attempts_list(
+            worker_name,
+            [AttemptSummary(attempt_id=attempt_id, finished=False)],
+        )
+
+    def set_retained_attempt(
+        self, worker_name: str, attempt_id: str = "att-1", retained: bool = True
+    ) -> None:
+        """Mark a Worker as holding a Retained Attempt."""
+        self._ensure_drain_state(worker_name)
+        self._retained[worker_name] = bool(retained)
+        if retained:
+            current = list(self._offline_attempts.get(worker_name, []))
+            if not any(
+                entry.attempt_id == attempt_id for entry in current
+            ):
+                current.insert(
+                    0,
+                    AttemptSummary(
+                        attempt_id=attempt_id,
+                        finished=False,
+                        attention_required=True,
+                    ),
+                )
+                self._offline_attempts[worker_name] = current
+
+    def clear_retained_attempt(self, worker_name: str) -> None:
+        """Clear a Worker's Retained Attempt flag."""
+        self._ensure_drain_state(worker_name)
+        self._retained[worker_name] = False
+
+    def get_retained_attempt(self, worker_name: str) -> bool:
+        """Return whether a Worker holds a Retained Attempt."""
+        self._ensure_drain_state(worker_name)
+        return bool(self._retained.get(worker_name, False))
 
     def start_probe(self, container_id: str) -> str:
         """Start a Probe for one stopped container; never blocks."""

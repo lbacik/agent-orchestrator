@@ -80,6 +80,15 @@ CREATE TABLE IF NOT EXISTS operation_log (
 );
 CREATE INDEX IF NOT EXISTS idx_operation_log_time ON operation_log(recorded_at);
 CREATE INDEX IF NOT EXISTS idx_operation_log_operation ON operation_log(operation_id);
+CREATE TABLE IF NOT EXISTS contract_commands (
+    request_id TEXT PRIMARY KEY,
+    worker_name TEXT NOT NULL,
+    container_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    expect_repo TEXT NOT NULL DEFAULT '',
+    operation_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -142,6 +151,39 @@ class WorkerSettings:
     backoff_exit_code: int | None = None
     incompatible: bool = False
     last_start_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class PendingCommand:
+    """One contract command persisted before sending, cleared once answered.
+
+    The request id and payload survive a crash so RUN retries with the
+    same request id after a restart instead of minting a new one.
+    """
+
+    request_id: str
+    worker_name: str
+    container_id: str
+    kind: str
+    expect_repo: str
+    operation_id: str
+    created_at: datetime
+
+
+def _pending_from_row(row: object) -> PendingCommand:
+    """Build a pending command from a database row."""
+    created = datetime.fromisoformat(str(row[6]))  # type: ignore[index]
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return PendingCommand(
+        request_id=str(row[0]),  # type: ignore[index]
+        worker_name=str(row[1]),  # type: ignore[index]
+        container_id=str(row[2]),  # type: ignore[index]
+        kind=str(row[3]),  # type: ignore[index]
+        expect_repo=str(row[4]),  # type: ignore[index]
+        operation_id=str(row[5]),  # type: ignore[index]
+        created_at=created,
+    )
 
 
 class StateStore:
@@ -655,3 +697,87 @@ class StateStore:
             )
             self._connection.commit()
             return int(cursor.rowcount)
+
+    def save_pending_command(
+        self,
+        request_id: str,
+        worker_name: str,
+        container_id: str,
+        kind: str,
+        expect_repo: str,
+        operation_id: str,
+        created_at: datetime | None = None,
+    ) -> PendingCommand:
+        """Persist a contract command before sending; retry uses the same id."""
+        moment = created_at if created_at is not None else self.now()
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        with self._lock:
+            self._connection.execute(
+                "INSERT INTO contract_commands"
+                " (request_id, worker_name, container_id, kind,"
+                " expect_repo, operation_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(request_id) DO NOTHING",
+                (
+                    request_id,
+                    worker_name,
+                    container_id,
+                    kind,
+                    expect_repo,
+                    operation_id,
+                    moment.isoformat(),
+                ),
+            )
+            self._connection.commit()
+        stored = self.get_pending_command(request_id)
+        assert stored is not None
+        return stored
+
+    def get_pending_command(self, request_id: str) -> PendingCommand | None:
+        """Return one persisted command by request id, if any."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT request_id, worker_name, container_id, kind,"
+                " expect_repo, operation_id, created_at"
+                " FROM contract_commands WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return _pending_from_row(row)
+
+    def get_pending_for_worker(
+        self, worker_name: str, kind: str
+    ) -> PendingCommand | None:
+        """Return the oldest persisted command for one Worker and kind."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT request_id, worker_name, container_id, kind,"
+                " expect_repo, operation_id, created_at"
+                " FROM contract_commands WHERE worker_name = ? AND kind = ?"
+                " ORDER BY created_at ASC LIMIT 1",
+                (worker_name, kind),
+            ).fetchone()
+        if row is None:
+            return None
+        return _pending_from_row(row)
+
+    def load_pending_commands(self) -> list[PendingCommand]:
+        """Return every persisted contract command, oldest first."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT request_id, worker_name, container_id, kind,"
+                " expect_repo, operation_id, created_at"
+                " FROM contract_commands ORDER BY created_at ASC"
+            ).fetchall()
+        return [_pending_from_row(row) for row in rows]
+
+    def clear_pending_command(self, request_id: str) -> None:
+        """Forget a contract command once it has been answered."""
+        with self._lock:
+            self._connection.execute(
+                "DELETE FROM contract_commands WHERE request_id = ?",
+                (request_id,),
+            )
+            self._connection.commit()

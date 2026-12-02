@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from agent_orchestrator.core import InvalidSettingError, OrchestratorCore
+from agent_orchestrator.operation_log import OperationEntry
 from agent_orchestrator.docker_host import DockerContractHost
 from agent_orchestrator.fake_host import FakeHost
 from agent_orchestrator.host import DiscoveredContainer
@@ -200,23 +201,74 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
     templates = Jinja2Templates(directory=PACKAGE_DIR / "templates")
     app.mount("/static", StaticFiles(directory=PACKAGE_DIR / "static"), name="static")
 
-    def panel_context(error: str | None = None) -> dict[str, object]:
+    def _known_worker_names() -> set[str]:
+        """Return the Worker names in the current Inventory view."""
+        return {row.worker_name for row in reconciled.worker_rows()}
+
+    def _inspector_from_query(request: Request) -> str | None:
+        """Return the preserved inspector Worker name, if it is still known."""
+        raw = request.query_params.get("inspector")
+        if raw is None:
+            return None
+        if raw in _known_worker_names():
+            return raw
+        return None
+
+    def _render_entry(entry: OperationEntry) -> dict[str, object]:
+        """Return the template view for one Operation log entry."""
+        return {
+            "recorded_at": entry.recorded_at.isoformat(),
+            "operation_id": entry.operation_id,
+            "source": entry.source,
+            "worker_name": entry.worker_name,
+            "action": entry.action,
+            "reason": dict(entry.reason),
+            "outcome": entry.outcome,
+            "text": reconciled.operation_text(entry),
+        }
+
+    def _preserve_inspector(inspector_name: str | None) -> str | None:
+        """Return the inspector to keep open after a POST, if still known."""
+        if inspector_name is None:
+            return None
+        if inspector_name in _known_worker_names():
+            return inspector_name
+        return None
+
+    def _build_inspector(worker_name: str) -> dict[str, object] | None:
+        """Return the inspector view for one Worker, or None when unknown."""
+        rows = {row.worker_name: row for row in reconciled.worker_rows()}
+        row = rows.get(worker_name)
+        if row is None:
+            return None
+        drain_started_at: str | None = None
+        for view in reconciled.drain_views:
+            if view.victim == worker_name:
+                drain_started_at = view.started_at.isoformat()
+                break
+        worker_groups: list[dict[str, object]] = []
+        for group in reconciled.operation_groups():
+            rendered = [
+                _render_entry(entry)
+                for entry in group.entries
+                if entry.worker_name == worker_name
+            ]
+            if rendered:
+                worker_groups.append(
+                    {"operation_id": group.operation_id, "entries": rendered}
+                )
+        return {
+            "row": row,
+            "drain_started_at": drain_started_at,
+            "operation_groups": worker_groups,
+        }
+
+    def panel_context(
+        error: str | None = None, inspector_name: str | None = None
+    ) -> dict[str, object]:
         groups = []
         for group in reconciled.operation_groups():
-            rendered = []
-            for entry in group.entries:
-                rendered.append(
-                    {
-                        "recorded_at": entry.recorded_at.isoformat(),
-                        "operation_id": entry.operation_id,
-                        "source": entry.source,
-                        "worker_name": entry.worker_name,
-                        "action": entry.action,
-                        "reason": dict(entry.reason),
-                        "outcome": entry.outcome,
-                        "text": reconciled.operation_text(entry),
-                    }
-                )
+            rendered = [_render_entry(entry) for entry in group.entries]
             groups.append({"operation_id": group.operation_id, "entries": rendered})
         return {
             "rows": reconciled.worker_rows(),
@@ -239,27 +291,53 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             "is_volume_mounted": reconciled.is_volume_mounted,
             "operation_groups": groups,
             "error": error,
+            "inspector": _build_inspector(inspector_name)
+            if inspector_name is not None
+            else None,
+            "inspector_name": inspector_name,
         }
 
     def render_panel(
-        request: Request, error: str | None = None, status_code: int = 200
+        request: Request,
+        error: str | None = None,
+        status_code: int = 200,
+        inspector_name: str | None = None,
     ) -> HTMLResponse:
         return templates.TemplateResponse(
-            request, "partials/workers.html", panel_context(error), status_code=status_code
+            request,
+            "partials/workers.html",
+            panel_context(error, inspector_name),
+            status_code=status_code,
         )
 
-    def read_only_panel(request: Request) -> HTMLResponse:
+    def read_only_panel(
+        request: Request, inspector_name: str | None = None
+    ) -> HTMLResponse:
         """Refuse an operator action on a read-only instance."""
-        return render_panel(request, error=READ_ONLY_MESSAGE, status_code=403)
+        return render_panel(
+            request,
+            error=READ_ONLY_MESSAGE,
+            status_code=403,
+            inspector_name=inspector_name,
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def inventory_page(request: Request) -> HTMLResponse:
-        return templates.TemplateResponse(request, "index.html", panel_context())
+        return templates.TemplateResponse(
+            request, "index.html", panel_context(None, _inspector_from_query(request))
+        )
 
     @app.get("/workers", response_class=HTMLResponse)
     def workers_table(request: Request) -> HTMLResponse:
         """Return the Worker panel as an HTML fragment for an HTMX swap."""
-        return render_panel(request)
+        return render_panel(request, inspector_name=_inspector_from_query(request))
+
+    @app.get("/workers/{worker_name}", response_class=HTMLResponse)
+    def worker_inspector(request: Request, worker_name: str) -> HTMLResponse:
+        """Return the Worker panel with the inspector open for one Worker."""
+        if worker_name not in _known_worker_names():
+            return HTMLResponse(f"Unknown Worker: {worker_name}.", status_code=404)
+        return render_panel(request, inspector_name=worker_name)
 
     @app.api_route(
         "/workers/{worker_name}/selection", methods=_STATE_CHANGING_METHODS
@@ -268,24 +346,26 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        inspector_name = _inspector_from_query(request)
         if reconciled.read_only:
-            return read_only_panel(request)
+            return read_only_panel(request, inspector_name)
         fields = await _form_fields(request)
         try:
             reconciled.set_selected(worker_name, _parse_checkbox(fields.get("selected")))
         except InvalidSettingError as exc:
             if str(exc) == READ_ONLY_MESSAGE:
-                return read_only_panel(request)
-            return render_panel(request, error=str(exc))
-        return render_panel(request)
+                return read_only_panel(request, inspector_name)
+            return render_panel(request, error=str(exc), inspector_name=inspector_name)
+        return render_panel(request, inspector_name=_preserve_inspector(inspector_name))
 
     @app.api_route("/workers/{worker_name}/priority", methods=_STATE_CHANGING_METHODS)
     async def change_priority(request: Request, worker_name: str) -> HTMLResponse:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        inspector_name = _inspector_from_query(request)
         if reconciled.read_only:
-            return read_only_panel(request)
+            return read_only_panel(request, inspector_name)
         fields = await _form_fields(request)
         raw = fields.get("priority")
         priority = _parse_int(raw if isinstance(raw, str) else None)
@@ -295,24 +375,25 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             reconciled.set_priority(worker_name, priority)
         except InvalidSettingError as exc:
             if str(exc) == READ_ONLY_MESSAGE:
-                return read_only_panel(request)
-            return render_panel(request, error=str(exc))
-        return render_panel(request)
+                return read_only_panel(request, inspector_name)
+            return render_panel(request, error=str(exc), inspector_name=inspector_name)
+        return render_panel(request, inspector_name=_preserve_inspector(inspector_name))
 
     @app.api_route("/workers/{worker_name}/forget", methods=_STATE_CHANGING_METHODS)
     async def forget_worker(request: Request, worker_name: str) -> HTMLResponse:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        inspector_name = _inspector_from_query(request)
         if reconciled.read_only:
-            return read_only_panel(request)
+            return read_only_panel(request, inspector_name)
         try:
             reconciled.forget_worker(worker_name)
         except InvalidSettingError as exc:
             if str(exc) == READ_ONLY_MESSAGE:
-                return read_only_panel(request)
-            return render_panel(request, error=str(exc))
-        return render_panel(request)
+                return read_only_panel(request, inspector_name)
+            return render_panel(request, error=str(exc), inspector_name=inspector_name)
+        return render_panel(request, inspector_name=_preserve_inspector(inspector_name))
 
     @app.api_route(
         "/workers/{worker_name}/backoff/clear", methods=_STATE_CHANGING_METHODS
@@ -321,15 +402,16 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        inspector_name = _inspector_from_query(request)
         if reconciled.read_only:
-            return read_only_panel(request)
+            return read_only_panel(request, inspector_name)
         try:
             reconciled.clear_backoff(worker_name)
         except InvalidSettingError as exc:
             if str(exc) == READ_ONLY_MESSAGE:
-                return read_only_panel(request)
-            return render_panel(request, error=str(exc))
-        return render_panel(request)
+                return read_only_panel(request, inspector_name)
+            return render_panel(request, error=str(exc), inspector_name=inspector_name)
+        return render_panel(request, inspector_name=_preserve_inspector(inspector_name))
 
     @app.api_route("/settings/limit", methods=_STATE_CHANGING_METHODS)
     async def change_limit(request: Request) -> HTMLResponse:
@@ -341,31 +423,33 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         fields = await _form_fields(request)
         raw = fields.get("limit")
         limit = _parse_int(raw if isinstance(raw, str) else None)
+        inspector_name = _inspector_from_query(request)
         try:
             if limit is None:
                 raise InvalidSettingError("Running limit must be an integer of 1 or more.")
             reconciled.set_running_limit(limit)
         except InvalidSettingError as exc:
             if str(exc) == READ_ONLY_MESSAGE:
-                return read_only_panel(request)
-            return render_panel(request, error=str(exc))
-        return render_panel(request)
+                return read_only_panel(request, inspector_name)
+            return render_panel(request, error=str(exc), inspector_name=inspector_name)
+        return render_panel(request, inspector_name=inspector_name)
 
     @app.api_route("/run", methods=_STATE_CHANGING_METHODS)
     async def change_run(request: Request) -> HTMLResponse:
         forbidden = _state_change_forbidden(request)
         if forbidden is not None:
             return forbidden
+        inspector_name = _inspector_from_query(request)
         if reconciled.read_only:
-            return read_only_panel(request)
+            return read_only_panel(request, inspector_name)
         fields = await _form_fields(request)
         try:
             reconciled.set_run_enabled(_parse_run(fields.get("run")))
         except InvalidSettingError as exc:
             if str(exc) == READ_ONLY_MESSAGE:
-                return read_only_panel(request)
-            return render_panel(request, error=str(exc))
-        return render_panel(request)
+                return read_only_panel(request, inspector_name)
+            return render_panel(request, error=str(exc), inspector_name=inspector_name)
+        return render_panel(request, inspector_name=inspector_name)
 
 
     @app.get("/operations/export")
