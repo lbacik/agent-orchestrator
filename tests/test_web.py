@@ -91,8 +91,9 @@ def test_worker_added_and_removed_appears_after_next_cycle_without_restart() -> 
 
     core.cycle()
 
-    assert "beta" not in client.get("/").text
-    assert "beta" not in client.get("/workers").text
+    # The Worker row is gone; the Operation log keeps the history.
+    assert "<td>beta</td>" not in client.get("/").text
+    assert "<td>beta</td>" not in client.get("/workers").text
 
 
 def test_containers_sharing_worker_name_appear_as_one_duplicate_row() -> None:
@@ -374,7 +375,8 @@ def test_missing_worker_shows_forget_which_removes_its_settings(
         "/workers/alpha/forget", headers=HX_HEADERS
     )
     assert response.status_code == 200
-    assert "alpha" not in TestClient(create_app(core)).get("/workers").text
+    # The Worker row is gone; the Operation log keeps the history.
+    assert "<td>alpha</td>" not in TestClient(create_app(core)).get("/workers").text
 
 
 def test_control_strip_shows_running_and_unselected_running_counts(

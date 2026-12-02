@@ -8,8 +8,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
+from datetime import datetime
+
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -129,6 +131,18 @@ def _state_change_forbidden(request: Request) -> HTMLResponse | None:
     return None
 
 
+def _parse_moment(raw: str) -> datetime | None:
+    """Parse an ISO datetime query param; None when it is not a datetime."""
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment
+
+
 def create_app(core: OrchestratorCore | None = None) -> FastAPI:
     """Build the web app around the given core, defaulting to demo data."""
     reconciled = create_demo_core() if core is None else core
@@ -158,12 +172,30 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
     app.mount("/static", StaticFiles(directory=PACKAGE_DIR / "static"), name="static")
 
     def panel_context(error: str | None = None) -> dict[str, object]:
+        groups = []
+        for group in reconciled.operation_groups():
+            rendered = []
+            for entry in group.entries:
+                rendered.append(
+                    {
+                        "recorded_at": entry.recorded_at.isoformat(),
+                        "operation_id": entry.operation_id,
+                        "source": entry.source,
+                        "worker_name": entry.worker_name,
+                        "action": entry.action,
+                        "reason": dict(entry.reason),
+                        "outcome": entry.outcome,
+                        "text": reconciled.operation_text(entry),
+                    }
+                )
+            groups.append({"operation_id": group.operation_id, "entries": rendered})
         return {
             "rows": reconciled.worker_rows(),
             "run_enabled": reconciled.run_enabled,
             "running_limit": reconciled.running_limit,
             "running_count": reconciled.running_count,
             "running_unselected_count": reconciled.running_unselected_count,
+            "operation_groups": groups,
             "error": error,
         }
 
@@ -247,5 +279,20 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         except InvalidSettingError as exc:
             return render_panel(request, error=str(exc))
         return render_panel(request)
+
+
+    @app.get("/operations/export")
+    def export_operations(request: Request) -> object:
+        """Return the machine-readable Operation log for a time window."""
+        raw_from = request.query_params.get("from")
+        raw_to = request.query_params.get("to")
+        start = _parse_moment(raw_from) if raw_from else None
+        end = _parse_moment(raw_to) if raw_to else None
+        if (raw_from and start is None) or (raw_to and end is None):
+            return JSONResponse(
+                {"detail": "Query params 'from' and 'to' must be ISO datetimes."},
+                status_code=400,
+            )
+        return JSONResponse(reconciled.export_operations(start=start, end=end))
 
     return app

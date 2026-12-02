@@ -1,9 +1,19 @@
 """Orchestrator core: reconciliation cycle and Worker-rows views."""
 
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
 
 from agent_orchestrator.host import DiscoveredContainer, Host
+from agent_orchestrator.operation_log import (
+    OperationEntry,
+    OperationGroup,
+    OperationSource,
+    format_entry_text,
+    group_by_operation,
+)
 from agent_orchestrator.state_store import StateStore
 
 WorkerDockerState = Literal["running", "stopped", "duplicate", "missing"]
@@ -38,19 +48,33 @@ class OrchestratorCore:
     Selection, Priority, the Running limit and the RUN switch live in the
     State store by Worker name, so they survive container recreations and
     Orchestrator restarts on the same state directory.
+
+    The Operation log records every operator setting change and every host
+    change RUN did not make, found by diffing each cycle's observation
+    against the previous one.
     """
 
-    def __init__(self, host: Host, state_store: StateStore | None = None) -> None:
+    def __init__(
+        self,
+        host: Host,
+        state_store: StateStore | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._host = host
         self._store = state_store if state_store is not None else StateStore(None)
+        if clock is not None:
+            self._store.set_clock(clock)
         self._containers: list[DiscoveredContainer] = []
         self._rows: tuple[WorkerRow, ...] = ()
+        self._previous: dict[str, list[DiscoveredContainer]] | None = None
 
     def cycle(self) -> None:
         """Run one discovery round and refresh the Worker-rows view."""
         self._containers = list(self._host.discover())
         for container in self._containers:
             self._store.ensure_worker(container.worker_name, container.engine)
+        self._record_observed()
+        self._store.prune_operations()
         self._rebuild()
 
     def worker_rows(self) -> tuple[WorkerRow, ...]:
@@ -88,10 +112,37 @@ class OrchestratorCore:
                 count += 1
         return count
 
+    def operation_entries(self) -> list[OperationEntry]:
+        """Return the persisted Operation log entries, oldest first."""
+        return self._store.list_operations()
+
+    def operation_groups(self) -> list[OperationGroup]:
+        """Return the Operation log grouped by operation id."""
+        return group_by_operation(self._store.list_operations())
+
+    def operation_text(self, entry: OperationEntry) -> str:
+        """Render an entry's text from its structured fields."""
+        return format_entry_text(entry)
+
+    def export_operations(
+        self, start: datetime | None = None, end: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Return the machine-readable entries within the time window."""
+        return self._store.export_operations(start=start, end=end)
+
     def set_selected(self, worker_name: str, selected: bool) -> None:
         """Persist Selection of a known Worker and refresh the view."""
         self._require_known(worker_name)
+        old_settings = self._store.get_worker(worker_name)
+        assert old_settings is not None
+        old = old_settings.selected
         self._store.set_selected(worker_name, selected)
+        self._log_operator(
+            worker_name=worker_name,
+            action="selection",
+            reason={"old": old, "new": selected},
+            outcome="applied",
+        )
         self._rebuild()
 
     def set_priority(self, worker_name: str, priority: int) -> None:
@@ -101,7 +152,16 @@ class OrchestratorCore:
         if not 0 <= priority <= 100:
             raise InvalidSettingError("Priority must be an integer from 0 to 100.")
         self._require_known(worker_name)
+        old_settings = self._store.get_worker(worker_name)
+        assert old_settings is not None
+        old = old_settings.priority
         self._store.set_priority(worker_name, priority)
+        self._log_operator(
+            worker_name=worker_name,
+            action="priority",
+            reason={"old": old, "new": priority},
+            outcome="applied",
+        )
         self._rebuild()
 
     def set_running_limit(self, limit: int) -> None:
@@ -110,11 +170,25 @@ class OrchestratorCore:
             raise InvalidSettingError("Running limit must be an integer of 1 or more.")
         if limit < 1:
             raise InvalidSettingError("Running limit must be an integer of 1 or more.")
+        old = self._store.get_running_limit()
         self._store.set_running_limit(limit)
+        self._log_operator(
+            worker_name="",
+            action="running_limit",
+            reason={"old": old, "new": limit},
+            outcome="applied",
+        )
 
     def set_run_enabled(self, enabled: bool) -> None:
         """Persist the RUN switch and refresh the view."""
+        old = self._store.is_run_enabled()
         self._store.set_run_enabled(enabled)
+        self._log_operator(
+            worker_name="",
+            action="run",
+            reason={"old": old, "new": enabled},
+            outcome="applied",
+        )
         self._rebuild()
 
     def clear_new(self, worker_name: str) -> None:
@@ -129,8 +203,133 @@ class OrchestratorCore:
         present = {container.worker_name for container in self._containers}
         if settings is None or not settings.selected or worker_name in present:
             raise InvalidSettingError("Only missing Workers can be forgotten.")
+        old_selected = settings.selected
+        old_priority = settings.priority
+        old_engine = settings.engine
         self._store.remove_worker(worker_name)
+        self._log_operator(
+            worker_name=worker_name,
+            action="forget",
+            reason={
+                "old_selected": old_selected,
+                "old_priority": old_priority,
+                "old_engine": old_engine,
+                "new": None,
+            },
+            outcome="forgotten",
+        )
         self._rebuild()
+
+    def _log_operator(
+        self, *, worker_name: str, action: str, reason: dict[str, Any], outcome: str
+    ) -> OperationEntry:
+        """Persist one `operator` entry with its own operation id."""
+        return self._store.append_operation(
+            operation_id=uuid.uuid4().hex,
+            source="operator",
+            worker_name=worker_name,
+            action=action,
+            reason=reason,
+            outcome=outcome,
+            recorded_at=self._store.now(),
+        )
+
+    def _log_observed(
+        self,
+        operation_id: str,
+        worker_name: str,
+        action: str,
+        reason: dict[str, Any],
+        outcome: str = "noted",
+    ) -> OperationEntry:
+        source: OperationSource = "observed"
+        return self._store.append_operation(
+            operation_id=operation_id,
+            source=source,
+            worker_name=worker_name,
+            action=action,
+            reason=reason,
+            outcome=outcome,
+            recorded_at=self._store.now(),
+        )
+
+    def _record_observed(self) -> None:
+        """Diff this cycle's observation against the previous one."""
+        current: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            current.setdefault(container.worker_name, []).append(container)
+        previous = self._previous
+        self._previous = {name: list(items) for name, items in current.items()}
+        if previous is None:
+            return
+        operation_id = uuid.uuid4().hex
+        pending: list[tuple[str, str, dict[str, Any]]] = []
+        for worker_name in sorted(set(current) | set(previous)):
+            before = previous.get(worker_name, [])
+            after = current.get(worker_name, [])
+            if not before and after:
+                first = sorted(after, key=lambda item: item.container_id)[0]
+                pending.append(
+                    (
+                        worker_name,
+                        "appeared",
+                        {"container_id": first.container_id, "engine": first.engine},
+                    )
+                )
+                if len(after) > 1:
+                    pending.append(
+                        (
+                            worker_name,
+                            "duplicate",
+                            {
+                                "container_ids": sorted(
+                                    item.container_id for item in after
+                                )
+                            },
+                        )
+                    )
+                continue
+            if before and not after:
+                pending.append((worker_name, "missing", {}))
+                continue
+            if len(before) == 1 and len(after) == 1:
+                old_state = before[0].docker_state
+                new_state = after[0].docker_state
+                if old_state == "stopped" and new_state == "running":
+                    pending.append(
+                        (
+                            worker_name,
+                            "docker_start",
+                            {
+                                "old": old_state,
+                                "new": new_state,
+                                "container_id": after[0].container_id,
+                            },
+                        )
+                    )
+                elif old_state == "running" and new_state == "stopped":
+                    pending.append(
+                        (
+                            worker_name,
+                            "docker_stop",
+                            {
+                                "old": old_state,
+                                "new": new_state,
+                                "container_id": after[0].container_id,
+                            },
+                        )
+                    )
+                continue
+            if len(before) == 1 and len(after) > 1:
+                pending.append(
+                    (
+                        worker_name,
+                        "duplicate",
+                        {"container_ids": sorted(item.container_id for item in after)},
+                    )
+                )
+        for worker_name, action, reason in pending:
+            self._log_observed(operation_id, worker_name, action, reason)
 
     def _require_known(self, worker_name: str) -> None:
         if self._store.get_worker(worker_name) is None:
@@ -211,6 +410,10 @@ class OrchestratorCore:
         selected_rows.sort(key=lambda row: (-row.priority, row.worker_name))
         unmanageable_rows.sort(key=lambda row: row.worker_name)
         self._rows = tuple(selected_rows + unselected_rows + unmanageable_rows)
+
+    def _now(self) -> datetime:
+        """Return the current time from the store's clock."""
+        return self._store.now()
 
 
 def _status_for(
