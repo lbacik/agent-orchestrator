@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from agent_orchestrator.core import InvalidSettingError, OrchestratorCore
+from agent_orchestrator.docker_host import DockerContractHost
 from agent_orchestrator.fake_host import FakeHost
 from agent_orchestrator.host import DiscoveredContainer
 from agent_orchestrator.state_store import READ_ONLY_MESSAGE, StateStore
@@ -24,6 +25,7 @@ PACKAGE_DIR = Path(__file__).parent
 
 RECONCILE_INTERVAL_SECONDS: float = 1.0
 STATE_DIR_ENV_VAR = "AGENT_ORCHESTRATOR_STATE_DIR"
+DEFAULT_REAL_STATE_DIR = Path("/data")
 
 FORBIDDEN_MESSAGE = (
     "State-changing routes require POST with an HX-Request header "
@@ -63,6 +65,33 @@ def create_demo_core(state_dir: Path | None = None) -> OrchestratorCore:
             ),
         ]
     )
+    core = OrchestratorCore(host, store)
+    core.cycle()
+    return core
+
+
+def resolve_real_state_dir(state_dir: Path | None = None) -> Path:
+    """Return the explicit state directory, the env override, or `/data`."""
+    if state_dir is not None:
+        return state_dir
+    env_override = os.environ.get(STATE_DIR_ENV_VAR)
+    if env_override:
+        return Path(env_override)
+    return DEFAULT_REAL_STATE_DIR
+
+
+def create_real_core(
+    state_dir: Path | None = None, docker: str | None = None
+) -> OrchestratorCore:
+    """Build a core on the real Docker contract Host.
+
+    The state directory defaults to `/data` (or the env override); the Docker
+    binary defaults to the contract client's resolution (explicit flag, then
+    `AGENTFLEET_DOCKER`, then `docker`). Discovery failures leave an empty
+    Inventory with `discovery_error` set instead of raising.
+    """
+    store = StateStore(resolve_real_state_dir(state_dir) / "state.db")
+    host = DockerContractHost(docker=docker)
     core = OrchestratorCore(host, store)
     core.cycle()
     return core
