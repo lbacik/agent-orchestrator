@@ -29,6 +29,7 @@
         <th>Engine</th>
         <th>Priority</th>
         <th>Docker state</th>
+        <th>Intake</th>
         <th>Queue Count</th>
         <th>Status</th>
         <th></th>
@@ -37,7 +38,7 @@
     {% for group, title in [(ns.selected, "Selected — managed by RUN, highest Priority first"), (ns.unselected, "Not selected — RUN never starts or stops these"), (ns.unmanageable, "Not manageable")] %}
     {% if group %}
     <tbody>
-      <tr class="group"><th colspan="8">{{ title }}</th></tr>
+      <tr class="group"><th colspan="9">{{ title }}</th></tr>
       {% for row in group %}
       <tr>
         <td>{% if row.docker_state not in ("missing", "duplicate") %}<input type="checkbox" name="selected" value="on"{% if row.selected %} checked{% endif %} hx-post="/workers/{{ row.worker_name }}/selection{% if inspector_name %}?inspector={{ inspector_name }}{% endif %}" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML" title="Selection: RUN manages selected Workers"{% if read_only %} disabled{% endif %}>{% endif %}</td>
@@ -45,6 +46,7 @@
         <td>{{ row.engine }}</td>
         <td>{% if row.docker_state not in ("missing", "duplicate") %}<input type="number" name="priority" min="0" max="100" value="{{ row.priority }}" hx-post="/workers/{{ row.worker_name }}/priority{% if inspector_name %}?inspector={{ inspector_name }}{% endif %}" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML" title="Priority 0–100; higher wins a slot first"{% if read_only %} disabled{% endif %}>{% else %}<span class="muted">{{ row.priority }}</span>{% endif %}</td>
         <td>{{ row.docker_state }}{% if row.is_new %} <span class="badge">new</span>{% endif %}</td>
+        <td>{{ row.intake }}</td>
         <td>{{ row.queue_display }}</td>
         <td class="status">
           <div class="headline">{{ row.status_headline }}</div>
