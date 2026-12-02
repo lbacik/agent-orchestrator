@@ -197,6 +197,7 @@ class OrchestratorCore:
         self._clear_long_runs(now)
         self._refresh_queues(now)
         self._pump_probes(now)
+        self._reconcile_drains_from_workers(now)
         is_first = self._cycles_completed == 0
         run_on = self._store.is_run_enabled()
         read_only = self._store.read_only
@@ -1165,6 +1166,536 @@ class OrchestratorCore:
         uncovered = uncovered_by_rank(ranked_names, queues)
         return grouped, ranked_names, uncovered
 
+    def _orch_drain_command(
+        self, status: WorkerStatus
+    ) -> tuple[str, datetime] | None:
+        """Return RUN-owned Drain (request id, start time), if one is in progress.
+
+        A Drain is recognised from the Worker itself: an `orch-`
+        `pending_stop`, or a closed Intake that is paused with no Attempt
+        after RUN's own `stop`. The start time is taken from that command's
+        `created_at`, so a restart shows the same start as before the crash.
+        """
+        pending = status.pending_stop
+        if isinstance(pending, str) and pending.startswith(ORCH_REQUEST_PREFIX):
+            for command in status.recent_commands:
+                kind = getattr(command, "kind", None)
+                if kind is None and isinstance(command, dict):
+                    kind = command.get("kind")
+                request_id = getattr(command, "request_id", None)
+                if request_id is None and isinstance(command, dict):
+                    request_id = command.get("request_id")
+                if request_id == pending and kind == "stop":
+                    created = getattr(command, "created_at", None)
+                    if created is None and isinstance(command, dict):
+                        created = command.get("created_at")
+                    if isinstance(created, datetime):
+                        return (pending, created)
+                    break
+            return (pending, self._now())
+        if (
+            status.intake == "closed"
+            and status.instance_state == "paused"
+            and not status.has_attempt
+        ):
+            newest = self._newest_stop_resume(status)
+            if newest is not None:
+                kind = getattr(newest, "kind", None)
+                if kind is None and isinstance(newest, dict):
+                    kind = newest.get("kind")
+                request_id = getattr(newest, "request_id", None)
+                if request_id is None and isinstance(newest, dict):
+                    request_id = newest.get("request_id")
+                if (
+                    kind == "stop"
+                    and isinstance(request_id, str)
+                    and request_id.startswith(ORCH_REQUEST_PREFIX)
+                ):
+                    created = getattr(newest, "created_at", None)
+                    if created is None and isinstance(newest, dict):
+                        created = newest.get("created_at")
+                    if isinstance(created, datetime):
+                        return (request_id, created)
+                    return (request_id, self._now())
+        return None
+
+    def _reconcile_drains_from_workers(self, now: datetime) -> None:
+        """Rebuild Drains from Worker state with no local copy of the plan.
+
+        After a crash the in-memory plan is gone; RUN recognises its own
+        Drains from each Worker's `orch-` `pending_stop` (or a paused
+        RUN-owned Intake) and takes the start time from `created_at`.
+        The successor is re-derived from the current ranking, so a restart
+        never interrupts a task nor exceeds the limit.
+        """
+        existing_by_victim: dict[str, tuple[str, _Drain]] = {}
+        for successor, drain in list(self._drains.items()):
+            existing_by_victim[drain.victim] = (successor, drain)
+        try:
+            grouped, ranked_names, uncovered = self._ranking_snapshot(now)
+        except Exception:
+            return
+        victims: list[tuple[str, str, datetime, DiscoveredContainer]] = []
+        for container in self._containers:
+            if container.docker_state != "running":
+                continue
+            matches = grouped.get(container.worker_name, [])
+            if len(matches) != 1:
+                continue
+            settings = self._store.get_worker(container.worker_name)
+            if settings is None or not settings.selected:
+                continue
+            if self._is_hold(container.worker_name):
+                continue
+            if self._attention_reason(container.worker_name) is not None:
+                continue
+            status = self._read_gate_status(container)
+            if status is None:
+                continue
+            orch = self._orch_drain_command(status)
+            if orch is None:
+                continue
+            request_id, started_at = orch
+            victims.append(
+                (container.worker_name, request_id, started_at, container)
+            )
+        for worker_name, request_id, started_at, container in victims:
+            if worker_name in existing_by_victim:
+                successor, drain = existing_by_victim[worker_name]
+                drain.request_id = request_id
+                drain.started_at = started_at
+                drain.victim_container_id = container.container_id
+                successor_matches = grouped.get(drain.successor, [])
+                if len(successor_matches) == 1:
+                    drain.successor_container_id = successor_matches[0].container_id
+        tracked = set(existing_by_victim.keys())
+        untracked = [item for item in victims if item[0] not in tracked]
+        if not untracked:
+            return
+        priorities: dict[str, int] = {}
+        for name in ranked_names:
+            worker_settings = self._store.get_worker(name)
+            if worker_settings is not None:
+                priorities[name] = worker_settings.priority
+        used_successors = set(self._drains.keys())
+        used_victims = {drain.victim for drain in self._drains.values()}
+        untracked.sort(key=lambda item: (item[2], item[0]))
+        for victim_name, request_id, started_at, victim_container in untracked:
+            victim_priority = priorities.get(victim_name, 50)
+            best: str | None = None
+            for successor_name in ranked_names:
+                if successor_name in used_successors:
+                    continue
+                if successor_name in used_victims:
+                    continue
+                if successor_name == victim_name:
+                    continue
+                successor_matches = grouped.get(successor_name, [])
+                if len(successor_matches) != 1:
+                    continue
+                successor_container = successor_matches[0]
+                if successor_container.docker_state != "stopped":
+                    continue
+                if self._is_hold(successor_name):
+                    continue
+                if self._attention_reason(successor_name) is not None:
+                    continue
+                need = uncovered.get(successor_name)
+                if need is None or len(need) == 0:
+                    continue
+                successor_priority = priorities.get(successor_name, 50)
+                if victim_priority >= successor_priority:
+                    continue
+                best = successor_name
+                break
+            if best is None:
+                # Queues may still be unknown on the observing restart cycle
+                # (a Probe is in flight). Fall back to the persisted Operation
+                # log: the original `drain` entry names the successor for the
+                # same request id, so the Drain still shows with the Worker's
+                # `created_at` start time and no local copy of the plan.
+                try:
+                    entries = self._store.list_operations()
+                except Exception:
+                    entries = []
+                for entry in reversed(entries):
+                    if entry.action != "drain":
+                        continue
+                    reason = entry.reason
+                    if not isinstance(reason, dict):
+                        continue
+                    if reason.get("request_id") != request_id:
+                        continue
+                    candidate = reason.get("successor")
+                    if not isinstance(candidate, str):
+                        continue
+                    candidate_matches = grouped.get(candidate, [])
+                    if len(candidate_matches) != 1:
+                        continue
+                    if candidate in used_successors:
+                        continue
+                    if candidate_matches[0].docker_state != "stopped":
+                        continue
+                    best = candidate
+                    break
+                if best is None:
+                    continue
+            successor_matches = grouped.get(best, [])
+            if len(successor_matches) != 1:
+                continue
+            successor_container = successor_matches[0]
+            operation_id = uuid.uuid4().hex
+            self._drains[best] = _Drain(
+                victim=victim_name,
+                victim_container_id=victim_container.container_id,
+                successor=best,
+                successor_container_id=successor_container.container_id,
+                operation_id=operation_id,
+                request_id=request_id,
+                started_at=started_at,
+            )
+            used_successors.add(best)
+            used_victims.add(victim_name)
+            self._log_rotation(
+                operation_id=operation_id,
+                worker_name=victim_name,
+                action="drain",
+                reason={
+                    "successor": best,
+                    "request_id": request_id,
+                    "container_id": victim_container.container_id,
+                    "recovered": True,
+                },
+                outcome="draining",
+            )
+
+    def _successor_still_needs_slot(
+        self, drain: _Drain, now: datetime
+    ) -> bool:
+        """Return True when the successor still has Uncovered Demand."""
+        try:
+            _grouped, ranked_names, uncovered = self._ranking_snapshot(now)
+        except Exception:
+            return True
+        if drain.successor not in ranked_names:
+            return False
+        need = uncovered.get(drain.successor)
+        return need is not None and len(need) > 0
+
+    def _persist_and_send_stop(
+        self,
+        victim_name: str,
+        victim_container_id: str,
+        operation_id: str,
+        now: datetime,
+    ) -> str | None:
+        """Persist a `stop` before sending; retry keeps the same request id.
+
+        Returns the request id when the Worker answered, or None when the
+        command ended ambiguously and stays persisted for a same-id retry.
+        """
+        pending = self._store.get_pending_for_worker(victim_name, "stop")
+        if pending is not None:
+            request_id = pending.request_id
+            operation_id_to_log = pending.operation_id or operation_id
+        else:
+            request_id = self._new_orch_request_id()
+            operation_id_to_log = operation_id
+            self._store.save_pending_command(
+                request_id,
+                victim_name,
+                victim_container_id,
+                "stop",
+                ROTATION_EXPECT_REPO,
+                operation_id_to_log,
+                now,
+            )
+        request_stop = getattr(self._host, "request_stop")
+        try:
+            request_stop(
+                victim_container_id, request_id, ROTATION_EXPECT_REPO
+            )
+        except HostError as exc:
+            self._log_rotation(
+                operation_id=operation_id_to_log,
+                worker_name=victim_name,
+                action="drain",
+                reason={
+                    "request_id": request_id,
+                    "error": exc.outcome,
+                },
+                outcome="failed",
+            )
+            return None
+        except AttributeError:
+            self._store.clear_pending_command(request_id)
+            return None
+        self._store.clear_pending_command(request_id)
+        return request_id
+
+    def _persist_and_send_resume(
+        self,
+        worker_name: str,
+        container_id: str,
+        operation_id: str,
+        now: datetime,
+    ) -> str | None:
+        """Persist a `resume` before sending; retry keeps the same request id."""
+        pending = self._store.get_pending_for_worker(worker_name, "resume")
+        if pending is not None:
+            request_id = pending.request_id
+            operation_id_to_log = pending.operation_id or operation_id
+        else:
+            request_id = self._new_orch_request_id()
+            operation_id_to_log = operation_id
+            self._store.save_pending_command(
+                request_id,
+                worker_name,
+                container_id,
+                "resume",
+                ROTATION_EXPECT_REPO,
+                operation_id_to_log,
+                now,
+            )
+        request_resume = getattr(self._host, "request_resume")
+        try:
+            request_resume(container_id, request_id, ROTATION_EXPECT_REPO)
+        except HostError as exc:
+            self._log_rotation(
+                operation_id=operation_id_to_log,
+                worker_name=worker_name,
+                action="resume",
+                reason={
+                    "container_id": container_id,
+                    "request_id": request_id,
+                    "error": exc.outcome,
+                },
+                outcome="failed",
+            )
+            return None
+        except AttributeError:
+            self._store.clear_pending_command(request_id)
+            return None
+        self._store.clear_pending_command(request_id)
+        self._log_rotation(
+            operation_id=operation_id_to_log,
+            worker_name=worker_name,
+            action="resume",
+            reason={
+                "container_id": container_id,
+                "request_id": request_id,
+            },
+            outcome="resumed",
+        )
+        return request_id
+
+    def _retry_pending_stops(self, now: datetime) -> None:
+        """Retry persisted `stop` commands with the same request id.
+
+        A crash between persisting and answering, or an ambiguous reply,
+        stays in the outbox; RUN retries with the same request id instead
+        of minting a new one. The Worker deduplicates by request id.
+        """
+        _ = now
+        try:
+            pending_commands = self._store.load_pending_commands()
+        except Exception:
+            return
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        for pending in pending_commands:
+            if pending.kind != "stop":
+                continue
+            matches = grouped.get(pending.worker_name, [])
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "running":
+                continue
+            settings = self._store.get_worker(pending.worker_name)
+            if settings is None or not settings.selected:
+                continue
+            # Only retry when the Worker is a plausible drain victim;
+            # otherwise leave the entry for the next ranking pass.
+            request_stop = getattr(self._host, "request_stop", None)
+            if request_stop is None:
+                continue
+            try:
+                request_stop(
+                    container.container_id,
+                    pending.request_id,
+                    pending.expect_repo or ROTATION_EXPECT_REPO,
+                )
+            except HostError as exc:
+                self._log_rotation(
+                    operation_id=pending.operation_id or uuid.uuid4().hex,
+                    worker_name=pending.worker_name,
+                    action="drain",
+                    reason={
+                        "request_id": pending.request_id,
+                        "error": exc.outcome,
+                    },
+                    outcome="failed",
+                )
+                continue
+            except Exception:
+                continue
+            self._store.clear_pending_command(pending.request_id)
+
+    def _resume_orphaned_paused_victims(self, now: datetime) -> None:
+        """Resume paused RUN-owned Workers whose slot is no longer needed.
+
+        After a restart a paused victim with a RUN-owned Intake but no
+        successor with Uncovered Demand must be resumed instead of
+        Docker-stopped; the slot is freed without interrupting a task.
+        """
+        try:
+            grouped, ranked_names, uncovered = self._ranking_snapshot(now)
+        except Exception:
+            return
+        priorities: dict[str, int] = {}
+        for name in ranked_names:
+            worker_settings = self._store.get_worker(name)
+            if worker_settings is not None:
+                priorities[name] = worker_settings.priority
+        drained_victims = {drain.victim for drain in self._drains.values()}
+        for container in list(self._containers):
+            if container.docker_state != "running":
+                continue
+            worker_name = container.worker_name
+            if worker_name in drained_victims:
+                continue
+            matches = grouped.get(worker_name, [])
+            if len(matches) != 1:
+                continue
+            settings = self._store.get_worker(worker_name)
+            if settings is None or not settings.selected:
+                continue
+            if self._is_hold(worker_name):
+                continue
+            if self._attention_reason(worker_name) is not None:
+                continue
+            status = self._read_gate_status(container)
+            if status is None:
+                continue
+            if status.instance_state != "paused":
+                continue
+            if status.has_attempt:
+                continue
+            if status.intake != "closed":
+                continue
+            orch = self._orch_drain_command(status)
+            if orch is None:
+                continue
+            victim_priority = priorities.get(worker_name, 50)
+            needs_successor = False
+            for successor_name in ranked_names:
+                if successor_name == worker_name:
+                    continue
+                successor_matches = grouped.get(successor_name, [])
+                if len(successor_matches) != 1:
+                    continue
+                if successor_matches[0].docker_state != "stopped":
+                    continue
+                if self._is_hold(successor_name):
+                    continue
+                if self._attention_reason(successor_name) is not None:
+                    continue
+                need = uncovered.get(successor_name)
+                if need is None or len(need) == 0:
+                    continue
+                if victim_priority >= priorities.get(successor_name, 50):
+                    continue
+                needs_successor = True
+                break
+            if needs_successor:
+                continue
+            operation_id = uuid.uuid4().hex
+            self._persist_and_send_resume(
+                worker_name, container.container_id, operation_id, now
+            )
+
+    def _retry_pending_resumes(self, now: datetime) -> None:
+        """Retry persisted `resume` commands with the same request id."""
+        _ = now
+        try:
+            pending_commands = self._store.load_pending_commands()
+        except Exception:
+            return
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        for pending in pending_commands:
+            if pending.kind != "resume":
+                continue
+            matches = grouped.get(pending.worker_name, [])
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "running":
+                self._store.clear_pending_command(pending.request_id)
+                continue
+            status = self._read_gate_status(container)
+            if status is None:
+                continue
+            if status.intake != "closed":
+                self._store.clear_pending_command(pending.request_id)
+                continue
+            if self._is_hold(pending.worker_name):
+                continue
+            if self._attention_reason(pending.worker_name) is not None:
+                continue
+            newest = self._newest_stop_resume(status)
+            newest_id: str | None = None
+            if newest is not None:
+                candidate = getattr(newest, "request_id", None)
+                if candidate is None and isinstance(newest, dict):
+                    candidate = newest.get("request_id")
+                if isinstance(candidate, str):
+                    newest_id = candidate
+            if newest_id is not None and newest_id.startswith(
+                ORCH_REQUEST_PREFIX
+            ):
+                pass
+            elif newest_id != pending.request_id:
+                continue
+            request_resume = getattr(self._host, "request_resume", None)
+            if request_resume is None:
+                continue
+            try:
+                request_resume(
+                    container.container_id,
+                    pending.request_id,
+                    pending.expect_repo or ROTATION_EXPECT_REPO,
+                )
+            except HostError as exc:
+                self._log_rotation(
+                    operation_id=pending.operation_id or uuid.uuid4().hex,
+                    worker_name=pending.worker_name,
+                    action="resume",
+                    reason={
+                        "container_id": container.container_id,
+                        "request_id": pending.request_id,
+                        "error": exc.outcome,
+                    },
+                    outcome="failed",
+                )
+                continue
+            except Exception:
+                continue
+            self._store.clear_pending_command(pending.request_id)
+            self._log_rotation(
+                operation_id=pending.operation_id or uuid.uuid4().hex,
+                worker_name=pending.worker_name,
+                action="resume",
+                reason={
+                    "container_id": container.container_id,
+                    "request_id": pending.request_id,
+                },
+                outcome="resumed",
+            )
+
     def _run_rotations(self, now: datetime) -> None:
         """Progress Drains in parallel, then rotate slots with lazy Drain.
 
@@ -1176,6 +1707,11 @@ class OrchestratorCore:
         """
         if not hasattr(self._host, "request_stop"):
             return
+        self._reconcile_drains_from_workers(now)
+        self._retry_pending_stops(now)
+        self._reconcile_drains_from_workers(now)
+        self._resume_orphaned_paused_victims(now)
+        self._retry_pending_resumes(now)
         self._progress_drains(now)
         self._create_drains(now)
 
@@ -1554,6 +2090,17 @@ class OrchestratorCore:
             return
         victim = victim_matches[0]
         successor = successor_matches[0]
+        # If the successor no longer has Uncovered Demand, resume the victim
+        # instead of rotating: the slot is no longer needed.
+        if not self._successor_still_needs_slot(drain, self._now()):
+            self._persist_and_send_resume(
+                drain.victim,
+                victim.container_id,
+                drain.operation_id,
+                self._now(),
+            )
+            self._drains.pop(drain.successor, None)
+            return
         # Safety: never Docker-stop before paused with no Attempt after RUN stop.
         if self._drain_ready(drain) != "ready":
             superseded = self._drain_ready(drain) == "superseded"
@@ -1722,35 +2269,12 @@ class OrchestratorCore:
             except Exception:
                 should_resume = False
         if should_resume:
-            resume_id = self._new_orch_request_id()
-            try:
-                request_resume = getattr(self._host, "request_resume")
-                request_resume(
-                    successor.container_id, resume_id, ROTATION_EXPECT_REPO
-                )
-            except HostError as exc:
-                self._log_rotation(
-                    operation_id=drain.operation_id,
-                    worker_name=drain.successor,
-                    action="resume",
-                    reason={
-                        "container_id": successor.container_id,
-                        "request_id": resume_id,
-                        "error": exc.outcome,
-                    },
-                    outcome="failed",
-                )
-            else:
-                self._log_rotation(
-                    operation_id=drain.operation_id,
-                    worker_name=drain.successor,
-                    action="resume",
-                    reason={
-                        "container_id": successor.container_id,
-                        "request_id": resume_id,
-                    },
-                    outcome="resumed",
-                )
+            self._persist_and_send_resume(
+                drain.successor,
+                successor.container_id,
+                drain.operation_id,
+                self._now(),
+            )
         self._drains.pop(drain.successor, None)
 
     def _create_drains(self, now: datetime) -> None:
@@ -1825,29 +2349,26 @@ class OrchestratorCore:
             candidates.sort(key=lambda item: (item[0], item[1]))
             _, victim_name, victim_container = candidates[0]
             operation_id = uuid.uuid4().hex
-            request_id = self._new_orch_request_id()
-            try:
-                request_stop = getattr(self._host, "request_stop")
-                request_stop(
-                    victim_container.container_id,
-                    request_id,
-                    ROTATION_EXPECT_REPO,
-                )
-            except HostError as exc:
-                self._log_rotation(
-                    operation_id=operation_id,
-                    worker_name=victim_name,
-                    action="drain",
-                    reason={
-                        "successor": successor,
-                        "request_id": request_id,
-                        "error": exc.outcome,
-                    },
-                    outcome="failed",
-                )
+            request_id = self._persist_and_send_stop(
+                victim_name,
+                victim_container.container_id,
+                operation_id,
+                now,
+            )
+            if request_id is None:
                 continue
-            except AttributeError:
-                return
+            # The persisted command is cleared once answered; the Worker
+            # itself now carries the Drain (`orch-` pending or RUN-owned
+            # paused Intake). Re-read its start time from `created_at`.
+            started_at = now
+            try:
+                victim_status = self._read_gate_status(victim_container)
+            except Exception:
+                victim_status = None
+            if victim_status is not None:
+                orch = self._orch_drain_command(victim_status)
+                if orch is not None and orch[0] == request_id:
+                    started_at = orch[1]
             self._log_rotation(
                 operation_id=operation_id,
                 worker_name=victim_name,
@@ -1866,7 +2387,7 @@ class OrchestratorCore:
                 successor_container_id=container.container_id,
                 operation_id=operation_id,
                 request_id=request_id,
-                started_at=now,
+                started_at=started_at,
             )
             drained_victims.add(victim_name)
 
