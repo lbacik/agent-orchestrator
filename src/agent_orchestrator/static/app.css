@@ -74,3 +74,70 @@ button {
 #workers p {
   color: var(--muted);
 }
+
+#workers .error {
+  color: #9c1c1c;
+  background: #fdecec;
+  border: 1px solid #f3b8b8;
+  border-radius: 4px;
+  padding: 0.4rem 0.6rem;
+}
+
+.control-strip {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+
+.control-strip .limit {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--muted);
+}
+
+.control-strip input[type="number"] {
+  width: 4.5rem;
+  font: inherit;
+  padding: 0.2rem 0.4rem;
+}
+
+.control-strip .stat {
+  margin-left: auto;
+}
+
+button.stopped {
+  background: var(--muted);
+  border-color: var(--muted);
+}
+
+.badge {
+  display: inline-block;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 0.5rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 0.85rem;
+}
+
+.headline {
+  font-weight: 600;
+}
+
+tr.group th {
+  background: var(--bg);
+}
+
+td.status {
+  max-width: 22rem;
+}

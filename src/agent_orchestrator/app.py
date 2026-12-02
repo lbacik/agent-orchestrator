@@ -1,26 +1,50 @@
 """FastAPI application factory for the Orchestrator web UI."""
 
 import asyncio
+import os
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import parse_qsl, urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from agent_orchestrator.core import OrchestratorCore
+from agent_orchestrator.core import InvalidSettingError, OrchestratorCore
 from agent_orchestrator.fake_host import FakeHost
 from agent_orchestrator.host import DiscoveredContainer
+from agent_orchestrator.state_store import StateStore
 
 PACKAGE_DIR = Path(__file__).parent
 
 RECONCILE_INTERVAL_SECONDS: float = 1.0
+STATE_DIR_ENV_VAR = "AGENT_ORCHESTRATOR_STATE_DIR"
+
+FORBIDDEN_MESSAGE = (
+    "State-changing routes require POST with an HX-Request header "
+    "and a matching Origin."
+)
+
+_INT_RE = re.compile(r"[+-]?\d+")
+_STATE_CHANGING_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH"]
 
 
-def create_demo_core() -> OrchestratorCore:
+def resolve_state_dir(state_dir: Path | None = None) -> Path:
+    """Return the explicit state directory, the env override, or `./state`."""
+    if state_dir is not None:
+        return state_dir
+    env_override = os.environ.get(STATE_DIR_ENV_VAR)
+    if env_override:
+        return Path(env_override)
+    return Path("state")
+
+
+def create_demo_core(state_dir: Path | None = None) -> OrchestratorCore:
     """Build a core on a Fake Host seeded with demo Workers."""
+    store = StateStore(resolve_state_dir(state_dir) / "state.db")
     host = FakeHost(
         [
             DiscoveredContainer(
@@ -37,9 +61,72 @@ def create_demo_core() -> OrchestratorCore:
             ),
         ]
     )
-    core = OrchestratorCore(host)
+    core = OrchestratorCore(host, store)
     core.cycle()
     return core
+
+
+async def _form_fields(request: Request) -> dict[str, str]:
+    """Read urlencoded form fields without extra dependencies."""
+    body = await request.body()
+    fields: dict[str, str] = {}
+    for key, value in parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True):
+        fields.setdefault(key, value)
+    return fields
+
+
+def _parse_int(raw: str | None) -> int | None:
+    """Parse an operator integer field; None when it is not an integer."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if _INT_RE.fullmatch(text) is None:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _parse_checkbox(raw: object) -> bool:
+    """Parse a Selection checkbox: present-and-on means selected."""
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("on", "true", "1", "yes")
+
+
+def _parse_run(raw: object) -> bool:
+    """Parse the RUN switch value."""
+    text = "" if raw is None else str(raw).strip().lower()
+    if text in ("on", "true", "1"):
+        return True
+    if text in ("off", "false", "0"):
+        return False
+    raise InvalidSettingError("RUN must be on or off.")
+
+
+def _origin_matches_host(origin: str, request: Request) -> bool:
+    """Check the Origin header against the served host."""
+    try:
+        hostname = urlparse(origin).hostname
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    expected = request.url.hostname or ""
+    return hostname.lower() == expected.lower()
+
+
+def _state_change_forbidden(request: Request) -> HTMLResponse | None:
+    """Reject non-POST, non-HTMX, or foreign-Origin state changes with 403."""
+    if request.method != "POST":
+        return HTMLResponse(FORBIDDEN_MESSAGE, status_code=403)
+    if request.headers.get("hx-request") is None:
+        return HTMLResponse(FORBIDDEN_MESSAGE, status_code=403)
+    origin = request.headers.get("origin")
+    if origin is not None and not _origin_matches_host(origin, request):
+        return HTMLResponse(FORBIDDEN_MESSAGE, status_code=403)
+    return None
 
 
 def create_app(core: OrchestratorCore | None = None) -> FastAPI:
@@ -70,16 +157,95 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
     templates = Jinja2Templates(directory=PACKAGE_DIR / "templates")
     app.mount("/static", StaticFiles(directory=PACKAGE_DIR / "static"), name="static")
 
-    def render_with_workers(request: Request, template: str) -> HTMLResponse:
-        return templates.TemplateResponse(request, template, {"rows": reconciled.worker_rows()})
+    def panel_context(error: str | None = None) -> dict[str, object]:
+        return {
+            "rows": reconciled.worker_rows(),
+            "run_enabled": reconciled.run_enabled,
+            "running_limit": reconciled.running_limit,
+            "running_count": reconciled.running_count,
+            "running_unselected_count": reconciled.running_unselected_count,
+            "error": error,
+        }
+
+    def render_panel(request: Request, error: str | None = None) -> HTMLResponse:
+        return templates.TemplateResponse(request, "partials/workers.html", panel_context(error))
 
     @app.get("/", response_class=HTMLResponse)
     def inventory_page(request: Request) -> HTMLResponse:
-        return render_with_workers(request, "index.html")
+        return templates.TemplateResponse(request, "index.html", panel_context())
 
     @app.get("/workers", response_class=HTMLResponse)
     def workers_table(request: Request) -> HTMLResponse:
-        """Return the Worker table as an HTML fragment for an HTMX swap."""
-        return render_with_workers(request, "partials/workers.html")
+        """Return the Worker panel as an HTML fragment for an HTMX swap."""
+        return render_panel(request)
+
+    @app.api_route(
+        "/workers/{worker_name}/selection", methods=_STATE_CHANGING_METHODS
+    )
+    async def change_selection(request: Request, worker_name: str) -> HTMLResponse:
+        forbidden = _state_change_forbidden(request)
+        if forbidden is not None:
+            return forbidden
+        fields = await _form_fields(request)
+        try:
+            reconciled.set_selected(worker_name, _parse_checkbox(fields.get("selected")))
+        except InvalidSettingError as exc:
+            return render_panel(request, error=str(exc))
+        return render_panel(request)
+
+    @app.api_route("/workers/{worker_name}/priority", methods=_STATE_CHANGING_METHODS)
+    async def change_priority(request: Request, worker_name: str) -> HTMLResponse:
+        forbidden = _state_change_forbidden(request)
+        if forbidden is not None:
+            return forbidden
+        fields = await _form_fields(request)
+        raw = fields.get("priority")
+        priority = _parse_int(raw if isinstance(raw, str) else None)
+        try:
+            if priority is None:
+                raise InvalidSettingError("Priority must be an integer from 0 to 100.")
+            reconciled.set_priority(worker_name, priority)
+        except InvalidSettingError as exc:
+            return render_panel(request, error=str(exc))
+        return render_panel(request)
+
+    @app.api_route("/workers/{worker_name}/forget", methods=_STATE_CHANGING_METHODS)
+    async def forget_worker(request: Request, worker_name: str) -> HTMLResponse:
+        forbidden = _state_change_forbidden(request)
+        if forbidden is not None:
+            return forbidden
+        try:
+            reconciled.forget_worker(worker_name)
+        except InvalidSettingError as exc:
+            return render_panel(request, error=str(exc))
+        return render_panel(request)
+
+    @app.api_route("/settings/limit", methods=_STATE_CHANGING_METHODS)
+    async def change_limit(request: Request) -> HTMLResponse:
+        forbidden = _state_change_forbidden(request)
+        if forbidden is not None:
+            return forbidden
+        fields = await _form_fields(request)
+        raw = fields.get("limit")
+        limit = _parse_int(raw if isinstance(raw, str) else None)
+        try:
+            if limit is None:
+                raise InvalidSettingError("Running limit must be an integer of 1 or more.")
+            reconciled.set_running_limit(limit)
+        except InvalidSettingError as exc:
+            return render_panel(request, error=str(exc))
+        return render_panel(request)
+
+    @app.api_route("/run", methods=_STATE_CHANGING_METHODS)
+    async def change_run(request: Request) -> HTMLResponse:
+        forbidden = _state_change_forbidden(request)
+        if forbidden is not None:
+            return forbidden
+        fields = await _form_fields(request)
+        try:
+            reconciled.set_run_enabled(_parse_run(fields.get("run")))
+        except InvalidSettingError as exc:
+            return render_panel(request, error=str(exc))
+        return render_panel(request)
 
     return app
