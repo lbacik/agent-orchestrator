@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from agent_orchestrator.host import DiscoveredContainer, Host
-from agent_orchestrator.state_store import StateStore
+from agent_orchestrator.state_store import READ_ONLY_MESSAGE, StateStore
 
 WorkerDockerState = Literal["running", "stopped", "duplicate", "missing"]
 
@@ -67,6 +67,16 @@ class OrchestratorCore:
         return self._store.is_run_enabled()
 
     @property
+    def read_only(self) -> bool:
+        """Return True when another Orchestrator holds the state lock."""
+        return self._store.read_only
+
+    @property
+    def is_volume_mounted(self) -> bool:
+        """Report whether the state directory is a mounted volume."""
+        return self._store.is_volume_mounted
+
+    @property
     def running_limit(self) -> int:
         """Return the persisted Running limit (1 on a first install)."""
         return self._store.get_running_limit()
@@ -90,12 +100,14 @@ class OrchestratorCore:
 
     def set_selected(self, worker_name: str, selected: bool) -> None:
         """Persist Selection of a known Worker and refresh the view."""
+        self._require_writable()
         self._require_known(worker_name)
         self._store.set_selected(worker_name, selected)
         self._rebuild()
 
     def set_priority(self, worker_name: str, priority: int) -> None:
         """Persist Priority (integer 0 to 100) and refresh the view."""
+        self._require_writable()
         if isinstance(priority, bool) or not isinstance(priority, int):
             raise InvalidSettingError("Priority must be an integer from 0 to 100.")
         if not 0 <= priority <= 100:
@@ -106,6 +118,7 @@ class OrchestratorCore:
 
     def set_running_limit(self, limit: int) -> None:
         """Persist the Running limit (integer of 1 or more)."""
+        self._require_writable()
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise InvalidSettingError("Running limit must be an integer of 1 or more.")
         if limit < 1:
@@ -114,23 +127,30 @@ class OrchestratorCore:
 
     def set_run_enabled(self, enabled: bool) -> None:
         """Persist the RUN switch and refresh the view."""
+        self._require_writable()
         self._store.set_run_enabled(enabled)
         self._rebuild()
 
     def clear_new(self, worker_name: str) -> None:
         """Drop the `new` badge of a known Worker and refresh the view."""
+        self._require_writable()
         self._require_known(worker_name)
         self._store.clear_new(worker_name)
         self._rebuild()
 
     def forget_worker(self, worker_name: str) -> None:
         """Drop the settings of a `missing` Worker; offered only for those."""
+        self._require_writable()
         settings = self._store.get_worker(worker_name)
         present = {container.worker_name for container in self._containers}
         if settings is None or not settings.selected or worker_name in present:
             raise InvalidSettingError("Only missing Workers can be forgotten.")
         self._store.remove_worker(worker_name)
         self._rebuild()
+
+    def _require_writable(self) -> None:
+        if self._store.read_only:
+            raise InvalidSettingError(READ_ONLY_MESSAGE)
 
     def _require_known(self, worker_name: str) -> None:
         if self._store.get_worker(worker_name) is None:
