@@ -44,6 +44,15 @@ class FakeHost:
         self.stop_workers: list[str] = []
         self.fail_start: set[str] = set()
         self.fail_stop: set[str] = set()
+        self.fail_start_exit_codes: dict[str, int] = {}
+        self.fail_start_errors: dict[str, str] = {}
+        self.incompatible_workers: set[str] = set()
+        self.incompatible_exit_codes: dict[str, int] = {}
+        self.incompatible_errors: dict[str, str] = {}
+        self.crash_after_start: set[str] = set()
+        self.crash_exit_codes: dict[str, int] = {}
+        self.crash_errors: dict[str, str] = {}
+        self._crash_pending: dict[str, int] = {}
         self._queues: dict[str, QueueReading] = {}
         if queues is not None:
             for worker_name, items in queues.items():
@@ -63,6 +72,34 @@ class FakeHost:
     def discover(self) -> list[DiscoveredContainer]:
         """Return the current containers and record the call."""
         self.discover_calls += 1
+        if self._crash_pending:
+            crashed: list[DiscoveredContainer] = []
+            for container in self._containers:
+                pending = self._crash_pending.get(container.container_id)
+                if pending is None:
+                    crashed.append(container)
+                elif pending > 0:
+                    self._crash_pending[container.container_id] = pending - 1
+                    crashed.append(container)
+                else:
+                    del self._crash_pending[container.container_id]
+                    crashed.append(
+                        DiscoveredContainer(
+                            container_id=container.container_id,
+                            worker_name=container.worker_name,
+                            engine=container.engine,
+                            docker_state="stopped",
+                            capabilities=container.capabilities,
+                            exit_code=self.crash_exit_codes.get(
+                                container.container_id, 1
+                            ),
+                            exit_error=self.crash_errors.get(
+                                container.container_id,
+                                f"Fake early exit: {container.container_id}.",
+                            ),
+                        )
+                    )
+            self._containers = crashed
         return list(self._containers)
 
     def add_container(self, container: DiscoveredContainer) -> None:
@@ -122,6 +159,8 @@ class FakeHost:
                         engine=container.engine,
                         docker_state=container.docker_state,
                         capabilities=capabilities,
+                        exit_code=container.exit_code,
+                        exit_error=container.exit_error,
                     )
                 )
             else:
@@ -159,6 +198,79 @@ class FakeHost:
             return QueueReading(items=(), complete=True)
         return reading
 
+    def set_start_failure(
+        self, container_id: str, exit_code: int = 1, error: str | None = None
+    ) -> None:
+        """Make the next `start` of one container fail with error and code."""
+        self.fail_start.add(container_id)
+        self.fail_start_exit_codes[container_id] = exit_code
+        self.fail_start_errors[container_id] = (
+            error if error is not None else f"Fake start failed: {container_id}."
+        )
+
+    def clear_start_failure(self, container_id: str) -> None:
+        """Let `start` of one container succeed again."""
+        self.fail_start.discard(container_id)
+        self.fail_start_exit_codes.pop(container_id, None)
+        self.fail_start_errors.pop(container_id, None)
+
+    def set_incompatible(
+        self, worker_name: str, incompatible: bool = True,
+        exit_code: int = 3, error: str | None = None,
+    ) -> None:
+        """Make contract negotiation of one Worker fail or succeed."""
+        if incompatible:
+            self.incompatible_workers.add(worker_name)
+            self.incompatible_exit_codes[worker_name] = exit_code
+            self.incompatible_errors[worker_name] = (
+                error
+                if error is not None
+                else f"Fake negotiation failed: {worker_name}."
+            )
+        else:
+            self.incompatible_workers.discard(worker_name)
+            self.incompatible_exit_codes.pop(worker_name, None)
+            self.incompatible_errors.pop(worker_name, None)
+
+    def set_crash_after_start(
+        self, container_id: str, crash: bool = True,
+        exit_code: int = 1, error: str | None = None,
+    ) -> None:
+        """Make a container exit soon after the next `start`."""
+        if crash:
+            self.crash_after_start.add(container_id)
+            self.crash_exit_codes[container_id] = exit_code
+            self.crash_errors[container_id] = (
+                error if error is not None else f"Fake early exit: {container_id}."
+            )
+        else:
+            self.crash_after_start.discard(container_id)
+            self.crash_exit_codes.pop(container_id, None)
+            self.crash_errors.pop(container_id, None)
+
+    def simulate_exit(
+        self, container_id: str, exit_code: int = 1, error: str | None = None
+    ) -> None:
+        """Flip one running container to stopped with an exit code."""
+        message = error if error is not None else f"Fake exit: {container_id}."
+        updated_exit: list[DiscoveredContainer] = []
+        for container in self._containers:
+            if container.container_id == container_id:
+                updated_exit.append(
+                    DiscoveredContainer(
+                        container_id=container.container_id,
+                        worker_name=container.worker_name,
+                        engine=container.engine,
+                        docker_state="stopped",
+                        capabilities=container.capabilities,
+                        exit_code=exit_code,
+                        exit_error=message,
+                    )
+                )
+            else:
+                updated_exit.append(container)
+        self._containers = updated_exit
+
     def start(self, container_id: str) -> None:
         """Start one stopped container; records the call for safety checks."""
         target: DiscoveredContainer | None = None
@@ -171,9 +283,17 @@ class FakeHost:
         self.calls.append(("start", container_id))
         self.start_workers.append(worker_name)
         if container_id in self.fail_start:
-            raise HostError("start-failed", f"Fake start failed: {container_id}.")
+            raise HostError(
+                "start-failed",
+                self.fail_start_errors.get(
+                    container_id, f"Fake start failed: {container_id}."
+                ),
+                exit_code=self.fail_start_exit_codes.get(container_id, 1),
+            )
         if target is None:
-            raise HostError("start-failed", f"Unknown container: {container_id}.")
+            raise HostError(
+                "start-failed", f"Unknown container: {container_id}.", exit_code=1
+            )
         updated: list[DiscoveredContainer] = []
         for container in self._containers:
             if container.container_id == container_id:
@@ -189,6 +309,29 @@ class FakeHost:
             else:
                 updated.append(container)
         self._containers = updated
+        if container_id in self.crash_after_start:
+            self._crash_pending[container_id] = 1
+
+    def negotiate(self, container_id: str) -> None:
+        """Check contract negotiation; fail for `incompatible` Workers."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "incompatible", f"Unknown container: {container_id}.", exit_code=3
+            )
+        if target.worker_name in self.incompatible_workers:
+            raise HostError(
+                "incompatible",
+                self.incompatible_errors.get(
+                    target.worker_name,
+                    f"Fake negotiation failed: {target.worker_name}.",
+                ),
+                exit_code=self.incompatible_exit_codes.get(target.worker_name, 3),
+            )
 
     def stop(self, container_id: str) -> None:
         """Stop one running container; records the call for safety checks."""
@@ -220,6 +363,7 @@ class FakeHost:
             else:
                 updated_stop.append(container)
         self._containers = updated_stop
+        self._crash_pending.pop(container_id, None)
 
     def start_probe(self, container_id: str) -> str:
         """Start a Probe for one stopped container; never blocks."""

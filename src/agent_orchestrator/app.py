@@ -305,6 +305,23 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             return render_panel(request, error=str(exc))
         return render_panel(request)
 
+    @app.api_route(
+        "/workers/{worker_name}/backoff/clear", methods=_STATE_CHANGING_METHODS
+    )
+    async def clear_backoff(request: Request, worker_name: str) -> HTMLResponse:
+        forbidden = _state_change_forbidden(request)
+        if forbidden is not None:
+            return forbidden
+        if reconciled.read_only:
+            return read_only_panel(request)
+        try:
+            reconciled.clear_backoff(worker_name)
+        except InvalidSettingError as exc:
+            if str(exc) == READ_ONLY_MESSAGE:
+                return read_only_panel(request)
+            return render_panel(request, error=str(exc))
+        return render_panel(request)
+
     @app.api_route("/settings/limit", methods=_STATE_CHANGING_METHODS)
     async def change_limit(request: Request) -> HTMLResponse:
         forbidden = _state_change_forbidden(request)

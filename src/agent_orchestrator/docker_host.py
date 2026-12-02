@@ -101,7 +101,9 @@ class DockerContractHost:
         if completed.returncode != 0:
             detail = completed.stderr.decode("utf-8", "replace").strip()
             raise HostError(
-                "start-failed", f"docker start exited {completed.returncode}: {detail}"
+                "start-failed",
+                f"docker start exited {completed.returncode}: {detail}",
+                exit_code=completed.returncode,
             )
 
     def stop(self, container_id: str) -> None:
@@ -120,8 +122,52 @@ class DockerContractHost:
         if completed.returncode != 0:
             detail = completed.stderr.decode("utf-8", "replace").strip()
             raise HostError(
-                "stop-failed", f"docker stop exited {completed.returncode}: {detail}"
+                "stop-failed",
+                f"docker stop exited {completed.returncode}: {detail}",
+                exit_code=completed.returncode,
             )
+
+    def negotiate(self, container_id: str) -> None:
+        """Check contract negotiation of one running container.
+
+        Runs the contract ``identity`` read and refuses Workers whose
+        contract major does not match this client. Raises HostError with
+        the ``incompatible`` outcome when negotiation fails.
+        """
+        import subprocess  # noqa: F401 - kept for symmetry with start/stop
+
+        from agent_operator_contract import client as contract_client
+
+        try:
+            fleet = contract_client.discover(self._docker, timeout=self._timeout)
+        except Exception as exc:
+            raise HostError(
+                "incompatible", f"negotiation failed: {exc}", exit_code=3
+            ) from exc
+        target = None
+        for instance in fleet.instances:
+            if instance.container_id == container_id:
+                target = instance
+                break
+        if target is None:
+            raise HostError(
+                "incompatible",
+                f"Worker {container_id} not found for negotiation.",
+                exit_code=3,
+            )
+        try:
+            result = contract_client.invoke(
+                self._docker, target, ["identity"], timeout=self._timeout
+            )
+            envelope = contract_client.interpret(result)
+            result_doc = envelope["result"]
+            assert isinstance(result_doc, dict)
+            contract_client.ensure_mutation_allowed(result_doc, None)
+        except Exception as exc:
+            outcome = "incompatible"
+            code = 3
+            message = str(exc) if str(exc) else "contract negotiation failed"
+            raise HostError(outcome, message, exit_code=code) from exc
 
     def start_probe(self, container_id: str) -> str:
         """Start a Probe; always unsupported on contract 1.2.
