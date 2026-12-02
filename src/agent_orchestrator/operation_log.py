@@ -210,15 +210,40 @@ def format_entry_text(entry: OperationEntry) -> str:
             successor = reason.get("successor", "?")
             request_id = reason.get("request_id", "?")
             cause = reason.get("cause")
+            kind = reason.get("kind", "rotation")
+            if kind == "limit":
+                if cause is not None:
+                    return (
+                        f"{when} run drained Worker {worker}"
+                        f" to meet Running limit (request {request_id})"
+                        f" cancelled ({cause}) ({entry.outcome})"
+                    )
+                return (
+                    f"{when} run drained Worker {worker}"
+                    f" to meet Running limit (request {request_id})"
+                    f" ({entry.outcome})"
+                )
+            if kind == "preemption":
+                if cause is not None:
+                    return (
+                        f"{when} run preempted Worker {worker}"
+                        f" for {successor} (request {request_id})"
+                        f" cancelled ({cause}) ({entry.outcome})"
+                    )
+                return (
+                    f"{when} run preempted Worker {worker}"
+                    f" for {successor} (request {request_id})"
+                    f" ({entry.outcome})"
+                )
             if cause is not None:
                 return (
                     f"{when} run drained Worker {worker}"
-                    f" for {successor} (request {request_id})"
+                    f" for {successor} (rotation, request {request_id})"
                     f" cancelled ({cause}) ({entry.outcome})"
                 )
             return (
                 f"{when} run drained Worker {worker}"
-                f" for {successor} (request {request_id}) ({entry.outcome})"
+                f" for {successor} (rotation, request {request_id}) ({entry.outcome})"
             )
         if entry.action == "docker-stop":
             container_id = reason.get("container_id", "?")

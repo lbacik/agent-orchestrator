@@ -59,7 +59,7 @@ _REQUEST_ID_RE = re.compile(REQUEST_ID_PATTERN)
 
 @dataclass
 class _Drain:
-    """One in-progress lazy rotation: a victim drains for a successor."""
+    """One Drain: rotation/preemption swaps a slot, limit frees one."""
 
     victim: str
     victim_container_id: str
@@ -68,6 +68,7 @@ class _Drain:
     operation_id: str
     request_id: str
     started_at: datetime
+    kind: str = "rotation"
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,7 @@ class DrainView:
     successor: str
     started_at: datetime
     operation_id: str
+    kind: str = "rotation"
 
 
 @dataclass
@@ -1104,6 +1106,7 @@ class OrchestratorCore:
                 successor=drain.successor,
                 started_at=drain.started_at,
                 operation_id=drain.operation_id,
+                kind=drain.kind,
             )
             for drain in ordered
         )
@@ -1277,6 +1280,17 @@ class OrchestratorCore:
             return None
         if victim_matches[0].docker_state != "running":
             return None
+        if drain.kind == "limit":
+            victim_settings = self._store.get_worker(drain.victim)
+            if victim_settings is None or not victim_settings.selected:
+                return "victim-unselected"
+            running_total = sum(
+                1 for item in self._containers if item.docker_state == "running"
+            )
+            limit = self._store.get_running_limit()
+            if running_total <= limit:
+                return "limit-raised"
+            return None
         successor_matches = grouped.get(drain.successor, [])
         if len(successor_matches) != 1:
             return "successor-unavailable"
@@ -1295,13 +1309,19 @@ class OrchestratorCore:
         victim_uncovered = uncovered.get(drain.victim)
         if victim_uncovered is None:
             return "victim-unknown"
-        if len(victim_uncovered) != 0:
+        if drain.kind == "rotation" and len(victim_uncovered) != 0:
             return "victim-has-uncovered-demand"
         victim_priority = priorities.get(drain.victim, 50)
         successor_priority = priorities.get(drain.successor, 50)
         if victim_priority >= successor_priority:
             return "priority-changed"
         return None
+
+    def _drain_key(self, drain: _Drain) -> str:
+        """Return the dict key for a Drain (successor, or victim for limits)."""
+        if drain.kind == "limit":
+            return drain.victim
+        return drain.successor
 
     def _cancel_drain(self, drain: _Drain, cause: str) -> None:
         """Cancel one Drain with `resume` when RUN owns a running Intake."""
@@ -1327,19 +1347,21 @@ class OrchestratorCore:
             # (external overtake): drop the RUN-closed marker.
             if not self._is_run_owned(victim_container_id):
                 self._run_closed.discard(drain.victim)
+        log_worker = drain.successor if drain.kind != "limit" else drain.victim
         self._log_rotation(
             operation_id=drain.operation_id,
-            worker_name=drain.successor,
+            worker_name=log_worker,
             action="drain",
             reason={
                 "victim": drain.victim,
                 "successor": drain.successor,
                 "request_id": drain.request_id,
                 "cause": cause,
+                "kind": drain.kind,
             },
             outcome="cancelled",
         )
-        self._drains.pop(drain.successor, None)
+        self._drains.pop(self._drain_key(drain), None)
 
     def _cancel_stale_drains(self, now: datetime) -> None:
         """Cancel Drains whose reason no longer holds with `resume`."""
@@ -1386,6 +1408,8 @@ class OrchestratorCore:
         for successor in sorted(list(self._drains)):
             drain = self._drains.get(successor)
             if drain is None:
+                continue
+            if drain.kind == "limit":
                 continue
             if self._drain_ready(drain) == "ready":
                 ready.append(drain)
@@ -1509,7 +1533,9 @@ class OrchestratorCore:
             worker_settings = self._store.get_worker(name)
             if worker_settings is not None:
                 priorities[name] = worker_settings.priority
-        used_successors = set(self._drains.keys())
+        used_successors = {
+            drain.successor for drain in self._drains.values() if drain.kind != "limit"
+        }
         used_victims = {drain.victim for drain in self._drains.values()}
         untracked.sort(key=lambda item: (item[2], item[0]))
         for victim_name, request_id, started_at, victim_container in untracked:
@@ -1570,12 +1596,92 @@ class OrchestratorCore:
                         continue
                     best = candidate
                     break
-                if best is None:
+            if best is None:
+                # No successor with Uncovered Demand: this may be a limit
+                # Drain (no successor). Rebuild it when the log names it
+                # as a limit Drain, or when the host is still over the
+                # Running limit. Never rebuild when RUN is off: STOP only
+                # observes and must not resume a manually started Worker.
+                if not self._store.is_run_enabled() or self._store.read_only:
                     continue
+                limit_kind: str | None = None
+                try:
+                    entries2 = self._store.list_operations()
+                except Exception:
+                    entries2 = []
+                for entry in reversed(entries2):
+                    if entry.action != "drain":
+                        continue
+                    reason2 = entry.reason
+                    if not isinstance(reason2, dict):
+                        continue
+                    if reason2.get("request_id") != request_id:
+                        continue
+                    candidate_kind = reason2.get("kind")
+                    if candidate_kind == "limit":
+                        limit_kind = "limit"
+                    break
+                running_now = sum(
+                    1
+                    for item in self._containers
+                    if item.docker_state == "running"
+                )
+                if limit_kind != "limit":
+                    if running_now <= self._store.get_running_limit():
+                        continue
+                successor_matches_none = grouped.get(victim_name, [])
+                if len(successor_matches_none) != 1:
+                    continue
+                operation_id = uuid.uuid4().hex
+                self._drains[victim_name] = _Drain(
+                    victim=victim_name,
+                    victim_container_id=victim_container.container_id,
+                    successor="",
+                    successor_container_id="",
+                    operation_id=operation_id,
+                    request_id=request_id,
+                    started_at=started_at,
+                    kind="limit",
+                )
+                used_victims.add(victim_name)
+                self._log_rotation(
+                    operation_id=operation_id,
+                    worker_name=victim_name,
+                    action="drain",
+                    reason={
+                        "successor": "",
+                        "request_id": request_id,
+                        "container_id": victim_container.container_id,
+                        "recovered": True,
+                        "kind": "limit",
+                    },
+                    outcome="draining",
+                )
+                continue
             successor_matches = grouped.get(best, [])
             if len(successor_matches) != 1:
                 continue
             successor_container = successor_matches[0]
+            victim_uncovered_now = uncovered.get(victim_name)
+            recovered_kind = "rotation"
+            if victim_uncovered_now is not None and len(victim_uncovered_now) != 0:
+                recovered_kind = "preemption"
+            try:
+                entries3 = self._store.list_operations()
+            except Exception:
+                entries3 = []
+            for entry3 in reversed(entries3):
+                if entry3.action != "drain":
+                    continue
+                reason3 = entry3.reason
+                if not isinstance(reason3, dict):
+                    continue
+                if reason3.get("request_id") != request_id:
+                    continue
+                logged_kind = reason3.get("kind")
+                if logged_kind in ("rotation", "preemption"):
+                    recovered_kind = str(logged_kind)
+                break
             operation_id = uuid.uuid4().hex
             self._drains[best] = _Drain(
                 victim=victim_name,
@@ -1585,6 +1691,7 @@ class OrchestratorCore:
                 operation_id=operation_id,
                 request_id=request_id,
                 started_at=started_at,
+                kind=recovered_kind,
             )
             used_successors.add(best)
             used_victims.add(victim_name)
@@ -1597,6 +1704,7 @@ class OrchestratorCore:
                     "request_id": request_id,
                     "container_id": victim_container.container_id,
                     "recovered": True,
+                    "kind": recovered_kind,
                 },
                 outcome="draining",
             )
@@ -1792,6 +1900,11 @@ class OrchestratorCore:
             if worker_settings is not None:
                 priorities[name] = worker_settings.priority
         drained_victims = {drain.victim for drain in self._drains.values()}
+        running_total = sum(
+            1 for item in self._containers if item.docker_state == "running"
+        )
+        if running_total > self._store.get_running_limit():
+            return
         for container in list(self._containers):
             if container.docker_state != "running":
                 continue
@@ -1929,11 +2042,14 @@ class OrchestratorCore:
             )
 
     def _run_rotations(self, now: datetime) -> None:
-        """Progress Drains in parallel, then rotate slots with lazy Drain.
+        """Progress Drains in parallel, then converge slots with Drains.
 
-        A stopped selected Worker with Uncovered Demand takes the slot of a
-        running selected Worker with zero Uncovered Demand. Workers whose
-        Queue Count is unknown are treated as busy and are never drained.
+        A stopped selected Worker with Uncovered Demand preempts the
+        lowest-Priority running Worker of strictly lower Priority through
+        a Drain; equal Priority never preempts. Workers whose Queue Count
+        is unknown are treated as busy and are never drained. An excess
+        over the Running limit (lowered limit or manual start) Drains
+        idle Workers first, then lowest Priority, never unselected ones.
         Contract waits run in parallel; Docker operations stay serialized
         with at most one rotation's Docker pair per cycle.
         """
@@ -1949,15 +2065,19 @@ class OrchestratorCore:
             1 for item in self._containers if item.docker_state == "running"
         )
         if running < limit and self._drains:
-            for successor in sorted(list(self._drains)):
-                drain = self._drains.get(successor)
+            for key in sorted(list(self._drains)):
+                drain = self._drains.get(key)
                 if drain is None:
                     continue
-                self._cancel_drain(drain, "slot-freed")
+                if drain.kind == "limit":
+                    self._cancel_drain(drain, "limit-raised")
+                else:
+                    self._cancel_drain(drain, "slot-freed")
             return
         self._cancel_stale_drains(now)
         self._progress_drains(now)
         self._create_drains(now)
+        self._create_limit_drains(now)
 
     def _progress_drains(self, now: datetime) -> None:
         """Poll every Drain; run Docker ops for at most one ready rotation."""
@@ -1965,24 +2085,26 @@ class OrchestratorCore:
         if not self._drains:
             return
         ready: list[_Drain] = []
-        for successor in sorted(self._drains):
-            drain = self._drains[successor]
+        for key in sorted(self._drains):
+            drain = self._drains[key]
             outcome = self._drain_ready(drain)
             if outcome == "ready":
                 ready.append(drain)
             elif outcome == "superseded":
+                log_worker = drain.successor if drain.kind != "limit" else drain.victim
                 self._log_rotation(
                     operation_id=drain.operation_id,
-                    worker_name=drain.successor,
+                    worker_name=log_worker,
                     action="drain",
                     reason={
                         "victim": drain.victim,
                         "successor": drain.successor,
                         "request_id": drain.request_id,
+                        "kind": drain.kind,
                     },
                     outcome="superseded",
                 )
-                del self._drains[successor]
+                del self._drains[key]
         ready.sort(key=lambda item: (item.started_at, item.successor))
         if not ready:
             return
@@ -1995,31 +2117,32 @@ class OrchestratorCore:
         for container in self._containers:
             grouped.setdefault(container.worker_name, []).append(container)
         victim_matches = grouped.get(drain.victim, [])
-        successor_matches = grouped.get(drain.successor, [])
-        if len(victim_matches) != 1 or len(successor_matches) != 1:
+        if len(victim_matches) != 1:
             return "superseded"
         victim = victim_matches[0]
-        successor = successor_matches[0]
         if victim.docker_state != "running":
             return "superseded"
-        if successor.docker_state != "stopped":
-            return "superseded"
         victim_settings = self._store.get_worker(drain.victim)
-        successor_settings = self._store.get_worker(drain.successor)
-        if (
-            victim_settings is None
-            or successor_settings is None
-            or not victim_settings.selected
-            or not successor_settings.selected
-        ):
+        if victim_settings is None or not victim_settings.selected:
             return "superseded"
-        if self._is_hold(drain.victim) or self._is_hold(drain.successor):
+        if self._is_hold(drain.victim):
             return "superseded"
-        if (
-            self._attention_reason(drain.victim) is not None
-            or self._attention_reason(drain.successor) is not None
-        ):
+        if self._attention_reason(drain.victim) is not None:
             return "superseded"
+        if drain.kind != "limit":
+            successor_matches = grouped.get(drain.successor, [])
+            if len(successor_matches) != 1:
+                return "superseded"
+            successor = successor_matches[0]
+            if successor.docker_state != "stopped":
+                return "superseded"
+            successor_settings = self._store.get_worker(drain.successor)
+            if successor_settings is None or not successor_settings.selected:
+                return "superseded"
+            if self._is_hold(drain.successor):
+                return "superseded"
+            if self._attention_reason(drain.successor) is not None:
+                return "superseded"
         read_status = getattr(self._host, "read_status", None)
         if read_status is None:
             return "waiting"
@@ -2315,22 +2438,138 @@ class OrchestratorCore:
         )
         self._rebuild()
 
+    def _drain_pop(self, drain: _Drain) -> None:
+        """Forget a Drain by its key (successor, or victim for limits)."""
+        self._drains.pop(self._drain_key(drain), None)
+
     def _finish_rotation(self, drain: _Drain) -> None:
-        """Docker-stop the victim, then start (and maybe resume) the successor."""
+        """Docker-stop the victim, then start (and maybe resume) the successor.
+
+        Limit Drains only Docker-stop the victim: no successor takes the
+        freed slot.
+        """
         grouped: dict[str, list[DiscoveredContainer]] = {}
         for container in self._containers:
             grouped.setdefault(container.worker_name, []).append(container)
         victim_matches = grouped.get(drain.victim, [])
+        if drain.kind == "limit":
+            if len(victim_matches) != 1:
+                self._log_rotation(
+                    operation_id=drain.operation_id,
+                    worker_name=drain.victim,
+                    action="drain",
+                    reason={
+                        "victim": drain.victim,
+                        "successor": drain.successor,
+                        "kind": drain.kind,
+                    },
+                    outcome="superseded",
+                )
+                self._drain_pop(drain)
+                return
+            victim_only = victim_matches[0]
+            running_total = sum(
+                1 for item in self._containers if item.docker_state == "running"
+            )
+            if running_total <= self._store.get_running_limit():
+                self._persist_and_send_resume(
+                    drain.victim,
+                    victim_only.container_id,
+                    drain.operation_id,
+                    self._now(),
+                )
+                self._drain_pop(drain)
+                return
+            if self._drain_ready(drain) != "ready":
+                if self._drain_ready(drain) == "superseded":
+                    self._log_rotation(
+                        operation_id=drain.operation_id,
+                        worker_name=drain.victim,
+                        action="drain",
+                        reason={
+                            "victim": drain.victim,
+                            "successor": drain.successor,
+                            "kind": drain.kind,
+                        },
+                        outcome="superseded",
+                    )
+                    self._drain_pop(drain)
+                return
+            try:
+                self._host.stop(victim_only.container_id)
+            except HostError as exc:
+                self._log_rotation(
+                    operation_id=drain.operation_id,
+                    worker_name=drain.victim,
+                    action="docker-stop",
+                    reason={
+                        "container_id": victim_only.container_id,
+                        "request_id": drain.request_id,
+                        "error": exc.outcome,
+                        "kind": drain.kind,
+                    },
+                    outcome="failed",
+                )
+                self._drain_pop(drain)
+                return
+            try:
+                fresh = list(self._host.discover())
+            except HostError as exc2:
+                self._discovery_error = exc2.outcome
+                self._log_docker_unreadable(exc2.outcome)
+                return
+            self._discovery_error = None
+            self._containers = fresh
+            for item in self._containers:
+                self._store.ensure_worker(item.worker_name, item.engine)
+                if item.docker_state == "running":
+                    self._store.record_running(item.worker_name, self._now())
+            exited = any(
+                item.container_id == victim_only.container_id
+                and item.docker_state == "stopped"
+                for item in self._containers
+            )
+            if not exited:
+                self._log_rotation(
+                    operation_id=drain.operation_id,
+                    worker_name=drain.victim,
+                    action="docker-stop",
+                    reason={
+                        "container_id": victim_only.container_id,
+                        "request_id": drain.request_id,
+                        "kind": drain.kind,
+                    },
+                    outcome="failed",
+                )
+                self._drain_pop(drain)
+                return
+            self._log_rotation(
+                operation_id=drain.operation_id,
+                worker_name=drain.victim,
+                action="docker-stop",
+                reason={
+                    "container_id": victim_only.container_id,
+                    "request_id": drain.request_id,
+                    "kind": drain.kind,
+                },
+                outcome="stopped",
+            )
+            self._drain_pop(drain)
+            return
         successor_matches = grouped.get(drain.successor, [])
         if len(victim_matches) != 1 or len(successor_matches) != 1:
             self._log_rotation(
                 operation_id=drain.operation_id,
                 worker_name=drain.successor,
                 action="drain",
-                reason={"victim": drain.victim, "successor": drain.successor},
+                reason={
+                    "victim": drain.victim,
+                    "successor": drain.successor,
+                    "kind": drain.kind,
+                },
                 outcome="superseded",
             )
-            self._drains.pop(drain.successor, None)
+            self._drain_pop(drain)
             return
         victim = victim_matches[0]
         successor = successor_matches[0]
@@ -2343,7 +2582,7 @@ class OrchestratorCore:
                 drain.operation_id,
                 self._now(),
             )
-            self._drains.pop(drain.successor, None)
+            self._drain_pop(drain)
             return
         # Safety: never Docker-stop before paused with no Attempt after RUN stop.
         if self._drain_ready(drain) != "ready":
@@ -2353,10 +2592,10 @@ class OrchestratorCore:
                     operation_id=drain.operation_id,
                     worker_name=drain.successor,
                     action="drain",
-                    reason={"victim": drain.victim, "successor": drain.successor},
+                    reason={"victim": drain.victim, "successor": drain.successor, "kind": drain.kind},
                     outcome="superseded",
                 )
-                self._drains.pop(drain.successor, None)
+                self._drain_pop(drain)
             return
         try:
             self._host.stop(victim.container_id)
@@ -2372,7 +2611,7 @@ class OrchestratorCore:
                 },
                 outcome="failed",
             )
-            self._drains.pop(drain.successor, None)
+            self._drain_pop(drain)
             return
         try:
             fresh = list(self._host.discover())
@@ -2402,7 +2641,7 @@ class OrchestratorCore:
                 },
                 outcome="failed",
             )
-            self._drains.pop(drain.successor, None)
+            self._drain_pop(drain)
             return
         self._log_rotation(
             operation_id=drain.operation_id,
@@ -2431,10 +2670,10 @@ class OrchestratorCore:
                 operation_id=drain.operation_id,
                 worker_name=drain.successor,
                 action="drain",
-                reason={"victim": drain.victim, "successor": drain.successor},
+                reason={"victim": drain.victim, "successor": drain.successor, "kind": drain.kind},
                 outcome="superseded",
             )
-            self._drains.pop(drain.successor, None)
+            self._drain_pop(drain)
             return
         try:
             self._host.start(successor.container_id)
@@ -2449,7 +2688,7 @@ class OrchestratorCore:
                 },
                 outcome="failed",
             )
-            self._drains.pop(drain.successor, None)
+            self._drain_pop(drain)
             return
         try:
             fresh_after = list(self._host.discover())
@@ -2476,7 +2715,7 @@ class OrchestratorCore:
                 reason={"container_id": successor.container_id},
                 outcome="failed",
             )
-            self._drains.pop(drain.successor, None)
+            self._drain_pop(drain)
             return
         self._last_skip.pop(drain.successor, None)
         self._just_started.add(drain.successor)
@@ -2520,10 +2759,16 @@ class OrchestratorCore:
             )
             if resumed:
                 self._run_closed.discard(drain.successor)
-        self._drains.pop(drain.successor, None)
+        self._drain_pop(drain)
 
     def _create_drains(self, now: datetime) -> None:
-        """Start Drains for stopped Workers with Uncovered Demand."""
+        """Start Drains for stopped Workers with Uncovered Demand.
+
+        Rotation drains idle victims (zero Uncovered Demand); preemption
+        drains the lowest-Priority running Worker of strictly lower
+        Priority even when it has Uncovered Demand. Equal Priority never
+        preempts. Unknown Queue Counts are never drained.
+        """
         limit = self._store.get_running_limit()
         running = sum(
             1 for item in self._containers if item.docker_state == "running"
@@ -2538,8 +2783,11 @@ class OrchestratorCore:
             assert settings is not None
             priorities[worker_name] = settings.priority
         drained_victims = {drain.victim for drain in self._drains.values()}
+        used_successors = {
+            drain.successor for drain in self._drains.values() if drain.kind != "limit"
+        }
         for successor in ranked_names:
-            if successor in self._drains:
+            if successor in used_successors:
                 continue
             matches = grouped.get(successor, [])
             if len(matches) != 1:
@@ -2564,9 +2812,13 @@ class OrchestratorCore:
             if need is None or len(need) == 0:
                 continue
             successor_priority = priorities.get(successor, 50)
-            candidates: list[tuple[int, str, DiscoveredContainer]] = []
+            candidates: list[
+                tuple[int, str, DiscoveredContainer, bool]
+            ] = []
             for victim_name in ranked_names:
-                if victim_name in self._drains or victim_name in drained_victims:
+                if victim_name in drained_victims:
+                    continue
+                if victim_name in used_successors:
                     continue
                 if self._is_hold(victim_name):
                     continue
@@ -2581,18 +2833,24 @@ class OrchestratorCore:
                 if victim_name in self._just_started:
                     continue
                 victim_uncovered = uncovered.get(victim_name)
-                if victim_uncovered is None or len(victim_uncovered) != 0:
+                if victim_uncovered is None:
                     continue
                 victim_priority = priorities.get(victim_name, 50)
                 if victim_priority >= successor_priority:
                     continue
                 candidates.append(
-                    (victim_priority, victim_name, victim_container)
+                    (
+                        victim_priority,
+                        victim_name,
+                        victim_container,
+                        len(victim_uncovered) == 0,
+                    )
                 )
             if not candidates:
                 continue
             candidates.sort(key=lambda item: (item[0], item[1]))
-            _, victim_name, victim_container = candidates[0]
+            _, victim_name, victim_container, victim_idle = candidates[0]
+            drain_kind = "rotation" if victim_idle else "preemption"
             operation_id = uuid.uuid4().hex
             request_id = self._persist_and_send_stop(
                 victim_name,
@@ -2622,6 +2880,7 @@ class OrchestratorCore:
                     "successor": successor,
                     "request_id": request_id,
                     "container_id": victim_container.container_id,
+                    "kind": drain_kind,
                 },
                 outcome="draining",
             )
@@ -2633,8 +2892,129 @@ class OrchestratorCore:
                 operation_id=operation_id,
                 request_id=request_id,
                 started_at=started_at,
+                kind=drain_kind,
             )
             drained_victims.add(victim_name)
+            used_successors.add(successor)
+            self._run_closed.add(victim_name)
+
+    def _is_idle_for_limit(self, container: DiscoveredContainer) -> bool:
+        """Return True when a running Worker looks idle (no Attempt)."""
+        try:
+            status = self._read_gate_status(container)
+        except Exception:
+            return False
+        if status is None:
+            return False
+        if status.has_attempt:
+            return False
+        if bool(getattr(status, "has_retained_attempt", False)):
+            return False
+        return status.instance_state == "idle"
+
+    def _create_limit_drains(self, now: datetime) -> None:
+        """Drain excess Workers over the Running limit.
+
+        Idle Workers first, then lowest Priority; never unselected, Hold,
+        needs-attention, duplicate or missing Workers. A manual `docker
+        start` over the limit converges back through the same path. Each
+        limit Drain only Docker-stops its victim; raising the limit again
+        cancels these Drains with `resume`.
+        """
+        limit = self._store.get_running_limit()
+        running = sum(
+            1 for item in self._containers if item.docker_state == "running"
+        )
+        excess = running - limit
+        if excess <= 0:
+            return
+        in_flight_limits = sum(
+            1 for drain in self._drains.values() if drain.kind == "limit"
+        )
+        remaining = excess - in_flight_limits
+        if remaining <= 0:
+            return
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        drained_victims = {drain.victim for drain in self._drains.values()}
+        used_successors = {
+            drain.successor for drain in self._drains.values() if drain.kind != "limit"
+        }
+        candidates: list[tuple[int, int, str, DiscoveredContainer]] = []
+        for worker_name, matches in grouped.items():
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "running":
+                continue
+            if worker_name in drained_victims:
+                continue
+            if worker_name in used_successors:
+                continue
+            settings = self._store.get_worker(worker_name)
+            if settings is None or not settings.selected:
+                continue
+            if self._is_hold(worker_name):
+                continue
+            if self._attention_reason(worker_name) is not None:
+                continue
+            if worker_name in self._just_started:
+                continue
+            idle = self._is_idle_for_limit(container)
+            candidates.append(
+                (
+                    0 if idle else 1,
+                    settings.priority,
+                    worker_name,
+                    container,
+                )
+            )
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        for idle_flag, _prio, victim_name, victim_container in candidates[:remaining]:
+            _ = idle_flag
+            operation_id = uuid.uuid4().hex
+            request_id = self._persist_and_send_stop(
+                victim_name,
+                victim_container.container_id,
+                operation_id,
+                now,
+            )
+            if request_id is None:
+                continue
+            started_at = now
+            try:
+                victim_status = self._read_gate_status(victim_container)
+            except Exception:
+                victim_status = None
+            if victim_status is not None:
+                orch = self._orch_drain_command(victim_status)
+                if orch is not None and orch[0] == request_id:
+                    started_at = orch[1]
+            self._log_rotation(
+                operation_id=operation_id,
+                worker_name=victim_name,
+                action="drain",
+                reason={
+                    "successor": "",
+                    "request_id": request_id,
+                    "container_id": victim_container.container_id,
+                    "kind": "limit",
+                },
+                outcome="draining",
+            )
+            self._drains[victim_name] = _Drain(
+                victim=victim_name,
+                victim_container_id=victim_container.container_id,
+                successor="",
+                successor_container_id="",
+                operation_id=operation_id,
+                request_id=request_id,
+                started_at=started_at,
+                kind="limit",
+            )
             self._run_closed.add(victim_name)
 
     def _record_observed(self) -> None:
@@ -3300,15 +3680,38 @@ class OrchestratorCore:
             )
         for drain in self._drains.values():
             if drain.victim == worker_name:
+                if drain.kind == "limit":
+                    return (
+                        "Draining (limit)",
+                        f"Draining to meet Running limit"
+                        f" since {drain.started_at.isoformat()}.",
+                        "Waits for paused with no Attempt, then Docker stop; no hard timeout.",
+                    )
+                if drain.kind == "preemption":
+                    return (
+                        "Preemption",
+                        f"Preempted by {drain.successor} (preemption)"
+                        f" since {drain.started_at.isoformat()}.",
+                        "Waits for paused with no Attempt, then Docker stop; no hard timeout.",
+                    )
                 return (
                     "Draining",
-                    f"Draining for {drain.successor} since {drain.started_at.isoformat()}.",
+                    f"Draining for {drain.successor} (rotation)"
+                    f" since {drain.started_at.isoformat()}.",
                     "Waits for paused with no Attempt, then Docker stop; no hard timeout.",
                 )
-            if drain.successor == worker_name:
+            if drain.successor == worker_name and drain.kind != "limit":
+                if drain.kind == "preemption":
+                    return (
+                        "Waiting for Preemption",
+                        f"Waiting for Preemption of {drain.victim}"
+                        f" since {drain.started_at.isoformat()}.",
+                        "Starts after the predecessor is confirmed exited.",
+                    )
                 return (
                     "Waiting for Drain",
-                    f"Waiting for Drain of {drain.victim} since {drain.started_at.isoformat()}.",
+                    f"Waiting for Drain of {drain.victim} (rotation)"
+                    f" since {drain.started_at.isoformat()}.",
                     "Starts after the predecessor is confirmed exited.",
                 )
         if container.docker_state == "running":
