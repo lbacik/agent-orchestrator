@@ -1,0 +1,69 @@
+{# PROTOTYPE (#6) variant A, "Table": one control strip, one Worker table with a
+   status column that says why and what next, the Operation log as a table below. #}
+{% import "prototype/_macros.html" as m %}
+{% set managed = ["running", "exited"] %}
+{% set sel = s.workers|selectattr("selected")|selectattr("docker", "in", managed)|sort(attribute="priority", reverse=true)|list %}
+{% set unsel = s.workers|rejectattr("selected")|selectattr("docker", "in", managed)|sort(attribute="name")|list %}
+{% set other = s.workers|rejectattr("docker", "in", managed)|list %}
+
+<section class="panel a-controls">
+  {{ m.run_switch(s) }}
+  {{ m.limit_input(s) }}
+  <div class="stat"><span class="muted">Running</span> <strong>{{ sum.running }} / {{ s.limit }}</strong>
+    {% if sum.running_unselected %}<span class="muted small">({{ sum.running_unselected }} not selected)</span>{% endif %}</div>
+  <div class="stat"><span class="muted">Demand</span> <strong>{{ s.demand }}</strong> <span class="muted small">items</span></div>
+  <div class="stat"><span class="muted">Draining</span> <strong>{{ sum.draining|length }}</strong></div>
+</section>
+
+<section class="panel">
+  <h2>Workers</h2>
+  <table class="a-workers">
+    <thead>
+      <tr><th title="Selection">Sel.</th><th>Worker</th><th>Priority</th><th>Container</th><th>Queue Count</th><th>Status</th><th></th></tr>
+    </thead>
+    {% for group, title in [(sel, "Selected — managed by RUN, highest Priority first"), (unsel, "Not selected — RUN never starts or stops these"), (other, "Not manageable")] %}
+      {% if group %}
+      <tbody>
+        <tr class="group"><th colspan="7">{{ title }}</th></tr>
+        {% for w in group %}
+        <tr class="tone-row-{{ w.tone }}">
+          <td>{% if w.docker in managed %}{{ m.select_box(w, s) }}{% endif %}</td>
+          <td><strong>{{ w.name }}</strong>{% if w.new %} {{ m.badge("info", "new") }}{% endif %}<div class="muted small">{{ w.engine }}</div></td>
+          <td>{% if w.docker in managed %}{{ m.priority_input(w, s) }}{% else %}<span class="muted">{{ w.priority }}</span>{% endif %}</td>
+          <td>{{ m.container(w) }}</td>
+          <td>{{ m.queue(w) }}</td>
+          <td class="a-status">
+            <div class="headline tone-{{ w.tone }}-text">{{ w.headline }}</div>
+            <div class="small">{{ w.detail }}</div>
+            <div class="small muted">Next: {{ m.next_step(w, s) }}</div>
+          </td>
+          <td>{{ m.actions(w, s) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+      {% endif %}
+    {% endfor %}
+  </table>
+</section>
+
+<section class="panel">
+  <h2>Operation log</h2>
+  <table class="a-log">
+    <thead><tr><th>Time</th><th>Source</th><th>Worker</th><th>Action</th><th>Reason</th><th>Outcome</th></tr></thead>
+    {% for e in s.log %}
+    <tbody>
+      <tr>
+        <td>{{ e.time }}<div class="muted small">{{ e.op }}</div></td>
+        <td>{{ m.source(e.source) }}</td>
+        <td>{{ e.worker }}</td>
+        <td><strong>{{ e.action }}</strong></td>
+        <td class="small">{{ e.reason }}</td>
+        <td>{{ m.badge(e.outcome[0], e.outcome[1]) }}</td>
+      </tr>
+      {% for t, step in e.steps %}
+      <tr class="a-step"><td></td><td colspan="5" class="small muted"><span class="mono">{{ t }}</span> {{ step }}</td></tr>
+      {% endfor %}
+    </tbody>
+    {% endfor %}
+  </table>
+</section>

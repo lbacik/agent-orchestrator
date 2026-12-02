@@ -1,0 +1,106 @@
+{# PROTOTYPE (#6) variant C, "Summary + inspector": a plain-language summary of
+   what RUN is doing and who needs the operator; a compact Worker list on the left;
+   an inspector on the right that explains one Worker and holds its settings and its
+   own operations. The full Operation log is folded at the bottom. #}
+{% import "prototype/_macros.html" as m %}
+{% set managed = ["running", "exited"] %}
+{% set ordered = (s.workers|selectattr("selected")|selectattr("docker", "in", managed)|sort(attribute="priority", reverse=true)|list)
+               + (s.workers|rejectattr("selected")|selectattr("docker", "in", managed)|list)
+               + (s.workers|rejectattr("docker", "in", managed)|list) %}
+{% set picked = ordered|selectattr("name", "equalto", inspect)|first %}
+{% set base = "?variant=C&scenario=" ~ s.scenario %}
+
+<section class="panel c-summary">
+  <div class="c-controls">
+    {{ m.run_switch(s) }}
+    {{ m.limit_input(s) }}
+  </div>
+  <ul class="c-sentences">
+    <li>
+      {% if not s.run %}<strong>RUN is stopped.</strong> The Orchestrator only observes and logs.
+      {% elif s.first_cycle %}<strong>RUN is on</strong>, first cycle after restart: observing only.
+      {% else %}<strong>RUN is on.</strong>{% endif %}
+      {{ sum.running }} of {{ s.limit }} slots used{% if sum.running_unselected %}, {{ sum.running_unselected }} by a Worker RUN does not manage{% endif %}.
+    </li>
+    {% for w in sum.draining %}
+    <li>⏳ <a href="{{ base }}&worker={{ w.name }}">{{ w.name }}</a> is draining since {{ w.drain_since }}
+      {%- set nxt = sum.waiting|selectattr("tone", "equalto", "wait")|first %}{% if nxt %} so <a href="{{ base }}&worker={{ nxt.name }}">{{ nxt.name }}</a> can start{% endif %}.</li>
+    {% endfor %}
+    {% if sum.attention %}
+    <li>⚠ Need you:
+      {% for w in sum.attention %}<a href="{{ base }}&worker={{ w.name }}">{{ w.name }}</a> <span class="muted">({{ w.headline|lower }})</span>{{ ", " if not loop.last }}{% endfor %}.
+    </li>
+    {% endif %}
+  </ul>
+</section>
+
+<div class="c-layout">
+  <nav class="c-list panel">
+    {% for w in ordered %}
+      {% if loop.first or (w.selected and w.docker in managed) != (loop.previtem.selected and loop.previtem.docker in managed) %}
+        <div class="c-list-group muted small">{{ "Selected" if (w.selected and w.docker in managed) else "Not managed" }}</div>
+      {% endif %}
+      <a class="c-item {{ 'is-picked' if picked and picked.name == w.name }}" href="{{ base }}&worker={{ w.name }}">
+        <span class="dot tone-bg-{{ w.tone }}"></span>
+        <span class="c-name">{{ w.name }}</span>
+        <span class="c-prio muted">{{ w.priority }}</span>
+        <span class="c-head small muted">{{ w.headline }}</span>
+      </a>
+    {% endfor %}
+  </nav>
+
+  <section class="c-inspector panel">
+    {% if picked %}
+      {% set w = picked %}
+      <header class="c-ins-head">
+        <h2>{{ w.name }} <span class="muted small">{{ w.engine }}</span></h2>
+        {{ m.container(w) }}
+      </header>
+      <p class="c-big tone-{{ w.tone }}-text">{{ w.headline }}</p>
+      <dl class="c-facts">
+        <dt>Why</dt><dd>{{ w.detail }}</dd>
+        <dt>Next</dt><dd>{{ m.next_step(w, s) }}</dd>
+        <dt>Queue Count</dt><dd>{{ m.queue(w) }}</dd>
+        {% if w.drain_since %}<dt>Drain</dt><dd>in progress since {{ w.drain_since }}</dd>{% endif %}
+      </dl>
+      {% if w.docker in managed %}
+      <div class="c-settings">
+        {{ m.select_box(w, s, label=true) }}
+        {{ m.priority_input(w, s, label=true) }}
+        {{ m.actions(w, s) }}
+      </div>
+      {% else %}
+      <div class="c-settings">{{ m.actions(w, s) }}</div>
+      {% endif %}
+      <h3>Operations on {{ w.name }}</h3>
+      <ul class="c-ops">
+        {% for e in s.log if e.worker == w.name %}
+        <li>
+          <span class="muted small">{{ e.time }}</span> {{ m.source(e.source) }} <strong>{{ e.action }}</strong>
+          {{ m.badge(e.outcome[0], e.outcome[1]) }}
+          <div class="small">{{ e.reason }}</div>
+          {% for t, step in e.steps %}<div class="small muted"><span class="mono">{{ t }}</span> {{ step }}</div>{% endfor %}
+        </li>
+        {% else %}
+        <li class="muted small">No operations yet.</li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="muted c-empty">Choose a Worker on the left to see why it is in its state and what happens next.</p>
+    {% endif %}
+  </section>
+</div>
+
+<details class="panel c-log">
+  <summary><strong>Operation log</strong> <span class="muted small">{{ s.log|length }} entries</span></summary>
+  <ul class="c-ops">
+    {% for e in s.log %}
+    <li>
+      <span class="muted small">{{ e.time }} · {{ e.op }}</span> {{ m.source(e.source) }} <strong>{{ e.action }}</strong> {{ e.worker }}
+      {{ m.badge(e.outcome[0], e.outcome[1]) }}
+      <div class="small">{{ e.reason }}</div>
+      {% for t, step in e.steps %}<div class="small muted"><span class="mono">{{ t }}</span> {{ step }}</div>{% endfor %}
+    </li>
+    {% endfor %}
+  </ul>
+</details>

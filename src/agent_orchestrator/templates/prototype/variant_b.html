@@ -1,0 +1,104 @@
+{# PROTOTYPE (#6) variant B, "Slots board": the Running limit drawn as slots, each
+   holding the Worker that occupies it; a ranked waiting line of selected stopped
+   Workers; a side rail with controls and the Operation log as a timeline. #}
+{% import "prototype/_macros.html" as m %}
+{% set run = s.workers|selectattr("docker", "equalto", "running")|sort(attribute="priority", reverse=true)|list %}
+{% set waiting = s.workers|selectattr("selected")|selectattr("docker", "equalto", "exited")|sort(attribute="priority", reverse=true)|list %}
+{% set idle = s.workers|rejectattr("selected")|selectattr("docker", "equalto", "exited")|list %}
+{% set other = s.workers|selectattr("docker", "in", ["missing", "duplicate"])|list %}
+{% set successor = waiting|selectattr("tone", "equalto", "wait")|first %}
+
+<div class="b-layout">
+  <div class="b-main">
+    <section>
+      <h2>Slots <span class="muted small">{{ run|length }} of {{ s.limit }} used</span></h2>
+      <div class="b-slots">
+        {% for w in run %}
+        <article class="b-slot tone-border-{{ w.tone }} {{ 'is-foreign' if not w.selected }}">
+          <header>
+            <strong>{{ w.name }}</strong>
+            {% if w.selected %}{{ m.priority_input(w, s) }}{% else %}{{ m.badge("muted", "not selected") }}{% endif %}
+          </header>
+          {{ m.container(w) }}
+          <p class="headline tone-{{ w.tone }}-text">{{ w.headline }}</p>
+          <p class="small">{{ w.detail }}</p>
+          {% if w.drain_since and successor and s.run %}
+            <p class="b-handover">⟶ next in this slot: <strong>{{ successor.name }}</strong></p>
+          {% endif %}
+          <footer class="small muted">{{ m.next_step(w, s) }}</footer>
+        </article>
+        {% endfor %}
+        {% for i in range(s.limit - run|length) %}
+        <article class="b-slot is-free"><span class="muted">free slot</span></article>
+        {% endfor %}
+        {% if run|length > s.limit %}
+        <article class="b-slot is-over"><span class="tone-error-text">{{ run|length - s.limit }} over the limit</span></article>
+        {% endif %}
+      </div>
+    </section>
+
+    <section>
+      <h2>Waiting line <span class="muted small">selected, stopped; highest Priority first</span></h2>
+      <ol class="b-line">
+        {% for w in waiting %}
+        <li class="tone-border-{{ w.tone }}">
+          <div class="b-line-head">
+            <span class="b-rank">{{ loop.index }}</span>
+            <strong>{{ w.name }}</strong>
+            {{ m.priority_input(w, s) }}
+            <span class="b-queue">{{ m.queue(w) }}</span>
+            {{ m.select_box(w, s) }}
+          </div>
+          <div class="headline tone-{{ w.tone }}-text">{{ w.headline }}</div>
+          <div class="small">{{ w.detail }} <span class="muted">{{ m.next_step(w, s) }}</span></div>
+          {{ m.actions(w, s) }}
+        </li>
+        {% endfor %}
+      </ol>
+    </section>
+
+    <section>
+      <h2>Not managed by RUN</h2>
+      <ul class="b-other">
+        {% for w in idle + other %}
+        <li>
+          {% if w.docker == "exited" %}{{ m.select_box(w, s) }}{% else %}<span class="b-nobox"></span>{% endif %}
+          <strong>{{ w.name }}</strong>
+          {% if w.new %}{{ m.badge("info", "new") }}{% endif %}
+          {{ m.container(w) }}
+          <span class="small tone-{{ w.tone }}-text">{{ w.headline }}</span>
+          <span class="small muted">{{ w.next }}</span>
+          {{ m.actions(w, s) }}
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+  </div>
+
+  <aside class="b-rail">
+    <section class="panel b-controls">
+      {{ m.run_switch(s) }}
+      {{ m.limit_input(s) }}
+      <div class="small muted">Demand: {{ s.demand }} items · last cycle {{ s.last_cycle }}</div>
+    </section>
+
+    <section class="panel">
+      <h2>Operation log</h2>
+      <ol class="b-timeline">
+        {% for e in s.log %}
+        <li class="tone-border-{{ e.outcome[0] }}">
+          <div class="small muted">{{ e.time }} · {{ m.source(e.source) }} · {{ e.op }}</div>
+          <div><strong>{{ e.action }}</strong> {{ e.worker }}</div>
+          <div class="small">{{ e.reason }}</div>
+          {% if e.steps %}
+          <ul class="b-steps small muted">
+            {% for t, step in e.steps %}<li><span class="mono">{{ t }}</span> {{ step }}</li>{% endfor %}
+          </ul>
+          {% endif %}
+          {{ m.badge(e.outcome[0], e.outcome[1]) }}
+        </li>
+        {% endfor %}
+      </ol>
+    </section>
+  </aside>
+</div>

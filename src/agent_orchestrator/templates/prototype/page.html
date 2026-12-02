@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{# PROTOTYPE (#6), throwaway: three variants of the operator panel on the existing
+   "/" route, switched with ?variant= and ?scenario= from the floating bar. #}
+{% block head %}<link rel="stylesheet" href="/static/prototype.css">{% endblock %}
+{% block body_attrs %} class="proto proto-{{ variant }}"{% endblock %}
+{% block content %}
+<header class="app-header">
+  <h1>Agent Orchestrator</h1>
+  <span class="muted small">now {{ s.now }} · last cycle {{ s.last_cycle }}</span>
+</header>
+
+{% for tone, text in s.banners %}
+  <div class="banner tone-{{ tone }}">{{ text }}</div>
+{% endfor %}
+
+{% include "prototype/variant_" ~ variant|lower ~ ".html" %}
+
+{% include "prototype/_switcher.html" %}
+{% endblock %}

@@ -1,0 +1,36 @@
+{# PROTOTYPE (#6), throwaway: floating variant / scenario switcher. Not part of the design. #}
+<div class="proto-bar" role="toolbar" aria-label="Prototype switcher">
+  <button type="button" data-cycle="variant" data-step="-1" title="Previous variant (←)">◀</button>
+  <span class="proto-label">{{ variant }} · {{ variants[variant] }}</span>
+  <button type="button" data-cycle="variant" data-step="1" title="Next variant (→)">▶</button>
+  <span class="proto-sep"></span>
+  <button type="button" data-cycle="scenario" data-step="-1" title="Previous scenario (Shift+←)">◀</button>
+  <span class="proto-label">{{ scenarios[s.scenario] }}</span>
+  <button type="button" data-cycle="scenario" data-step="1" title="Next scenario (Shift+→)">▶</button>
+  <span class="proto-sep"></span>
+  <button type="button" hx-post="/prototype/reset" title="Reset all fixture state">reset</button>
+</div>
+<script>
+(() => {
+  const keys = {
+    variant: {{ variants.keys()|list|tojson }},
+    scenario: {{ scenarios.keys()|list|tojson }},
+  };
+  const current = { variant: {{ variant|tojson }}, scenario: {{ s.scenario|tojson }} };
+  function cycle(param, step) {
+    const list = keys[param];
+    const next = list[(list.indexOf(current[param]) + step + list.length) % list.length];
+    const url = new URL(location.href);
+    url.searchParams.set(param, next);
+    if (param === "scenario") url.searchParams.delete("worker");
+    location.replace(url);
+  }
+  document.querySelectorAll(".proto-bar [data-cycle]").forEach((b) =>
+    b.addEventListener("click", () => cycle(b.dataset.cycle, Number(b.dataset.step))));
+  document.addEventListener("keydown", (e) => {
+    if (e.target.closest("input, textarea, select, [contenteditable]")) return;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    cycle(e.shiftKey ? "scenario" : "variant", e.key === "ArrowLeft" ? -1 : 1);
+  });
+})();
+</script>

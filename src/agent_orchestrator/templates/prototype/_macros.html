@@ -1,0 +1,84 @@
+{# PROTOTYPE (#6), throwaway: small pieces shared by the variants (not layout). #}
+
+{% macro q(s) %}?scenario={{ s.scenario }}{% endmacro %}
+
+{% macro dis(s) %}{% if s.read_only %}disabled{% endif %}{% endmacro %}
+
+{% macro badge(tone, text) %}<span class="badge tone-{{ tone }}">{{ text }}</span>{% endmacro %}
+
+{% macro container(w) -%}
+  {%- if w.docker == "running" -%}
+    {{ badge("ok" if w.contract == "active" else "warn", "running · " ~ w.contract) }}
+  {%- elif w.docker == "exited" -%}
+    {{ badge("muted", "stopped") }}
+  {%- elif w.docker == "missing" -%}
+    {{ badge("muted", "missing") }}
+  {%- else -%}
+    {{ badge("error", "duplicate") }}
+  {%- endif -%}
+{%- endmacro %}
+
+{% macro queue(w) -%}
+  {%- if w.queue is none -%}
+    {%- if w.docker in ("running", "exited") and w.selected -%}<span class="tone-error-text">unknown</span>{%- else -%}<span class="muted">—</span>{%- endif -%}
+  {%- else -%}
+    <strong>{{ w.queue }}</strong> <span class="muted">· {{ w.uncovered }} uncovered</span>
+    <div class="muted small">read {{ w.queue_at }}</div>
+  {%- endif -%}
+{%- endmacro %}
+
+{% macro managed(w) %}{{ w.docker not in ("missing", "duplicate") }}{% endmacro %}
+
+{% macro select_box(w, s, label=false) -%}
+  <label class="select-box" title="Selection: RUN manages selected Workers">
+    <input type="checkbox" {% if w.selected %}checked{% endif %} {{ dis(s) }}
+           hx-post="/prototype/worker/{{ w.name }}/select{{ q(s) }}" hx-trigger="change">
+    {% if label %}<span>Managed by RUN</span>{% endif %}
+  </label>
+{%- endmacro %}
+
+{% macro priority_input(w, s, label=false) -%}
+  <label class="prio" title="Priority 0–100; higher wins a slot first">
+    {% if label %}<span>Priority</span>{% endif %}
+    <input type="number" name="priority" min="0" max="100" value="{{ w.priority }}" {{ dis(s) }}
+           hx-post="/prototype/worker/{{ w.name }}/priority{{ q(s) }}" hx-trigger="change">
+  </label>
+{%- endmacro %}
+
+{% macro actions(w, s) -%}
+  {% for a in w.actions %}
+    {% if a == "forget" %}
+      <button class="btn-small btn-ghost" {{ dis(s) }} hx-post="/prototype/worker/{{ w.name }}/forget{{ q(s) }}">Forget</button>
+    {% elif a == "clear-backoff" %}
+      <button class="btn-small btn-ghost" {{ dis(s) }} hx-post="/prototype/worker/{{ w.name }}/clear-backoff{{ q(s) }}">Clear backoff</button>
+    {% endif %}
+  {% endfor %}
+{%- endmacro %}
+
+{% macro run_switch(s) -%}
+  <button class="run-switch {{ 'is-on' if s.run else 'is-off' }}" {{ dis(s) }}
+          hx-post="/prototype/run{{ q(s) }}"
+          title="{{ 'Click to STOP: RUN then only observes and logs' if s.run else 'Click to RUN: manage selected Workers' }}">
+    <span class="dot"></span>{{ "RUN" if s.run else "STOPPED" }}
+  </button>
+{%- endmacro %}
+
+{% macro limit_input(s) -%}
+  <label class="limit">
+    <span>Running limit</span>
+    <input type="number" name="limit" min="0" max="50" value="{{ s.limit }}" {{ dis(s) }}
+           hx-post="/prototype/limit{{ q(s) }}" hx-trigger="change">
+  </label>
+{%- endmacro %}
+
+{% macro source(src) %}<span class="src src-{{ src }}">{{ src }}</span>{% endmacro %}
+
+{# What the operator should expect next, adjusted for STOP and the observe-only first cycle. #}
+{% macro next_step(w, s) -%}
+  {%- if not s.run and w.selected and w.docker in ("running", "exited") -%}
+    {%- if w.drain_since -%}STOP cancelled the Drain: RUN reopens its Intake and then only observes.
+    {%- else -%}RUN is stopped: nothing is started or drained; the Orchestrator only observes.{%- endif -%}
+  {%- elif s.first_cycle and w.selected and w.docker == "exited" and w.tone == "wait" -%}
+    First cycle after restart only observes. {{ w.next }}
+  {%- else -%}{{ w.next }}{%- endif -%}
+{%- endmacro %}
