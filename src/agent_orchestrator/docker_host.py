@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, NoReturn
 
 from agent_operator_contract import CONTRACT_MAJOR
 from agent_operator_contract import client as contract_client
+from agent_operator_contract import status as contract_status
 
 from agent_orchestrator.host import (
     AttemptSummary,
@@ -14,6 +17,7 @@ from agent_orchestrator.host import (
     HostError,
     QueueReading,
     QueueUnsupportedError,
+    StatusCommand,
     WorkerStatus,
 )
 
@@ -24,6 +28,82 @@ class QueueCount:
 
     count: int | None
     reason: str
+
+
+def _parse_time(value: str) -> datetime:
+    """Parse a contract ``Z`` timestamp into an aware datetime."""
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _error_for_envelope(
+    envelope: dict[str, object], exit_code: int
+) -> HostError:
+    """Map a producer ``ok:false`` envelope to a domain outcome."""
+    error = envelope.get("error")
+    code = ""
+    message = ""
+    if isinstance(error, dict):
+        raw_code = error.get("code")
+        raw_message = error.get("message")
+        if isinstance(raw_code, str):
+            code = raw_code
+        if isinstance(raw_message, str):
+            message = raw_message
+    detail = f"{code}: {message}" if message else code or "producer error"
+    if code in ("unsupported", "contract_mismatch"):
+        return HostError("incompatible", detail, exit_code=exit_code)
+    if code in (
+        "rejected",
+        "repository_mismatch",
+        "payload_mismatch",
+        "invalid_argument",
+        "usage",
+        "not_found",
+    ):
+        return HostError("rejected", detail, exit_code=exit_code)
+    return HostError("unavailable", detail, exit_code=exit_code)
+
+
+def _error_for_client(exc: Exception) -> HostError:
+    """Map a contract client failure to a domain outcome."""
+    code = getattr(exc, "code", "")
+    exit_code = getattr(exc, "exit_code", None)
+    exit_value: int | None = exit_code if isinstance(exit_code, int) else None
+    if isinstance(exc, contract_client.DockerUnavailableError):
+        return DockerUnreadableError(str(exc) or "docker unavailable")
+    if isinstance(exc, contract_client.ExecFailedError):
+        return HostError(
+            "unavailable", str(exc) or "docker exec failed", exit_code=exit_value
+        )
+    if isinstance(exc, contract_client.MalformedStdoutError):
+        return HostError(
+            "unavailable",
+            str(exc) or "producer reply unreadable",
+            exit_code=exit_value,
+        )
+    if isinstance(exc, contract_client.ClientError):
+        # Includes unknown/duplicate instance, stopped/running guards,
+        # contract mismatch and unsupported capability from the precheck.
+        text = str(exc) or code or "contract client error"
+        if code in ("client.contract_mismatch", "client.unsupported_capability"):
+            return HostError("incompatible", text, exit_code=exit_value)
+        if code in ("client.unknown_instance", "client.duplicate_instance"):
+            return HostError("unavailable", text, exit_code=exit_value)
+        if code in ("client.instance_stopped", "client.instance_running"):
+            return HostError("rejected", text, exit_code=exit_value)
+        return HostError("unavailable", text, exit_code=exit_value)
+    return HostError("unavailable", str(exc) or "docker unavailable")
+
+
+def _raise_for_envelope(envelope: dict[str, object], exit_code: int) -> NoReturn:
+    """Raise the domain outcome for a producer ``ok:false`` envelope."""
+    raise _error_for_envelope(envelope, exit_code)
 
 
 class DockerContractHost:
@@ -98,8 +178,14 @@ class DockerContractHost:
                 timeout=self._timeout,
                 check=False,
             )
+        except FileNotFoundError as exc:
+            raise DockerUnreadableError(f"docker unavailable: {exc}") from exc
+        except OSError as exc:
+            raise DockerUnreadableError(f"docker unavailable: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise DockerUnreadableError(f"docker start timed out: {exc}") from exc
         except Exception as exc:
-            raise HostError("start-failed", f"docker start failed: {exc}") from exc
+            raise HostError("unavailable", f"docker start failed: {exc}") from exc
         if completed.returncode != 0:
             detail = completed.stderr.decode("utf-8", "replace").strip()
             raise HostError(
@@ -119,8 +205,14 @@ class DockerContractHost:
                 timeout=self._timeout,
                 check=False,
             )
+        except FileNotFoundError as exc:
+            raise DockerUnreadableError(f"docker unavailable: {exc}") from exc
+        except OSError as exc:
+            raise DockerUnreadableError(f"docker unavailable: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise DockerUnreadableError(f"docker stop timed out: {exc}") from exc
         except Exception as exc:
-            raise HostError("stop-failed", f"docker stop failed: {exc}") from exc
+            raise HostError("unavailable", f"docker stop failed: {exc}") from exc
         if completed.returncode != 0:
             detail = completed.stderr.decode("utf-8", "replace").strip()
             raise HostError(
@@ -136,40 +228,45 @@ class DockerContractHost:
         contract major does not match this client. Raises HostError with
         the ``incompatible`` outcome when negotiation fails.
         """
-        import subprocess  # noqa: F401 - kept for symmetry with start/stop
-
-        from agent_operator_contract import client as contract_client
-
         try:
-            fleet = contract_client.discover(self._docker, timeout=self._timeout)
+            instance = self._resolve_instance(container_id)
+        except DockerUnreadableError:
+            raise
+        except HostError:
+            raise
         except Exception as exc:
-            raise HostError(
-                "incompatible", f"negotiation failed: {exc}", exit_code=3
-            ) from exc
-        target = None
-        for instance in fleet.instances:
-            if instance.container_id == container_id:
-                target = instance
-                break
-        if target is None:
-            raise HostError(
-                "incompatible",
-                f"Worker {container_id} not found for negotiation.",
-                exit_code=3,
-            )
+            raise HostError("unavailable", f"negotiation failed: {exc}") from exc
         try:
             result = contract_client.invoke(
-                self._docker, target, ["identity"], timeout=self._timeout
+                self._docker,
+                instance,
+                ["identity"],
+                timeout=contract_client.timeout_for("identity", self._timeout),
             )
-            envelope = contract_client.interpret(result)
-            result_doc = envelope["result"]
-            assert isinstance(result_doc, dict)
-            contract_client.ensure_mutation_allowed(result_doc, None)
         except Exception as exc:
-            outcome = "incompatible"
-            code = 3
-            message = str(exc) if str(exc) else "contract negotiation failed"
-            raise HostError(outcome, message, exit_code=code) from exc
+            raise _error_for_client(exc) from exc
+        try:
+            envelope = contract_client.interpret(result)
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        if envelope.get("ok") is not True:
+            _raise_for_envelope(envelope, result.exit_code)
+        result_doc = envelope["result"]
+        assert isinstance(result_doc, dict)
+        try:
+            contract_client.ensure_mutation_allowed(result_doc, None)
+        except contract_client.ClientError as exc:
+            raise HostError(
+                "incompatible",
+                str(exc) or "contract negotiation failed",
+                exit_code=exc.exit_code,
+            ) from exc
+        except Exception as exc:
+            raise HostError(
+                "incompatible",
+                str(exc) or "contract negotiation failed",
+                exit_code=3,
+            ) from exc
 
     def start_probe(self, container_id: str) -> str:
         """Start a Probe; always unsupported on contract 1.2.
@@ -188,40 +285,57 @@ class DockerContractHost:
         self, container_id: str, request_id: str, expect_repo: str
     ) -> None:
         """Close Intake with the contract `stop` (Drain start)."""
-        _ = container_id
-        _ = request_id
-        _ = expect_repo
-        raise HostError(
-            "stop-failed", "Contract stop is not supported on contract 1.2."
-        )
+        self._mutate(container_id, "stop", request_id, expect_repo)
 
     def request_resume(
         self, container_id: str, request_id: str, expect_repo: str
     ) -> None:
         """Reopen Intake with the contract `resume`."""
-        _ = container_id
-        _ = request_id
-        _ = expect_repo
-        raise HostError(
-            "resume-failed", "Contract resume is not supported on contract 1.2."
-        )
+        self._mutate(container_id, "resume", request_id, expect_repo)
 
     def read_status(self, container_id: str) -> WorkerStatus:
-        """Return contract status; unsupported on contract 1.2."""
-        _ = container_id
-        raise HostError(
-            "status-failed", "Contract status is not supported on contract 1.2."
-        )
+        """Return the contract status snapshot for one container.
+
+        Reports Intake state, `instance.state`, whether an Attempt is active,
+        the pending stop request and `recent_commands` (newest 20 first).
+        A running Worker is read online; a stopped Worker is read offline
+        from its volume without starting the engine.
+        """
+        instance = self._resolve_instance(container_id)
+        if instance.state == "running":
+            snapshot = self._read_online(instance, ["status"], "status")
+        else:
+            snapshot = self._read_offline(instance, ["status"], "status")
+        return self._status_from_snapshot(snapshot)
+
+    def read_command(self, container_id: str, request_id: str) -> StatusCommand:
+        """Fetch one committed operator command by request id."""
+        instance = self._resolve_instance(container_id)
+        argv = ["command", request_id]
+        if instance.state == "running":
+            result_doc = self._read_online(instance, argv, "command")
+        else:
+            result_doc = self._read_offline(instance, argv, "command")
+        command_raw = result_doc.get("command")
+        if not isinstance(command_raw, dict):
+            raise HostError(
+                "unavailable", f"command {request_id!r} is unreadable"
+            )
+        return self._command_from_record(command_raw)
 
     def read_attempts_offline(
         self, container_id: str
     ) -> tuple[AttemptSummary, ...]:
-        """Return an Offline Read of `attempts list`; unsupported on 1.2."""
-        _ = container_id
-        raise HostError(
-            "attempts-failed",
-            "Contract attempts list is not supported on contract 1.2.",
-        )
+        """Return an Offline Read of `attempts list` for one container.
+
+        Networkless and never reaching the tracker; used for stopped
+        Workers to find unfinished Attempts. A running Worker is read
+        online so gate checks keep working; a stopped Worker is read
+        offline from its volume. Raises HostError when the
+        Offline Read cannot be served.
+        """
+        instance = self._resolve_instance(container_id)
+        return self._attempts_for_instance(instance)
 
     def read_attempts(
         self, container_id: str
@@ -234,3 +348,270 @@ class DockerContractHost:
     ) -> tuple[AttemptSummary, ...]:
         """Alias for the Offline Read of `attempts list`."""
         return self.read_attempts_offline(container_id)
+
+    def _resolve_instance(
+        self, container_id: str
+    ) -> contract_client.Instance:
+        """Find one Fleet member by container id, or raise a domain outcome."""
+        try:
+            fleet = contract_client.discover(self._docker, timeout=self._timeout)
+        except Exception as exc:
+            raise DockerUnreadableError(f"docker unavailable: {exc}") from exc
+        for candidate in fleet.instances:
+            if candidate.container_id == container_id:
+                if candidate.contract != str(CONTRACT_MAJOR):
+                    raise HostError(
+                        "incompatible",
+                        f"Worker {container_id} speaks contract "
+                        f"{candidate.contract!r}; this client speaks "
+                        f"{CONTRACT_MAJOR}.",
+                        exit_code=3,
+                    )
+                return candidate
+        raise HostError(
+            "unavailable", f"Worker {container_id} is not in the Inventory."
+        )
+
+    def _read_online(
+        self, instance: contract_client.Instance, argv: list[str], operation: str
+    ) -> dict[str, Any]:
+        """Run one online read and return its ``result`` document."""
+        try:
+            result = contract_client.invoke(
+                self._docker,
+                instance,
+                argv,
+                timeout=contract_client.timeout_for(operation, self._timeout),
+            )
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        try:
+            envelope = contract_client.interpret(result)
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        if envelope.get("ok") is not True:
+            _raise_for_envelope(envelope, result.exit_code)
+        result_doc = envelope["result"]
+        assert isinstance(result_doc, dict)
+        return result_doc
+
+    def _read_offline(
+        self, instance: contract_client.Instance, argv: list[str], operation: str
+    ) -> dict[str, Any]:
+        """Run one Offline Read and return its ``result`` document."""
+        try:
+            target = contract_client.inspect_offline_target(
+                self._docker, instance, timeout=self._timeout
+            )
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        try:
+            result = contract_client.invoke_offline(
+                self._docker,
+                target,
+                argv,
+                timeout=contract_client.timeout_for(operation, self._timeout),
+            )
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        try:
+            envelope = contract_client.interpret(result)
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        if envelope.get("ok") is not True:
+            _raise_for_envelope(envelope, result.exit_code)
+        result_doc = envelope["result"]
+        assert isinstance(result_doc, dict)
+        return result_doc
+
+    def _status_from_snapshot(self, result_doc: dict[str, Any]) -> WorkerStatus:
+        """Map a status snapshot document to a domain WorkerStatus."""
+        try:
+            snapshot = contract_status.parse_status_lenient(result_doc)
+        except Exception as exc:
+            raise HostError(
+                "unavailable", f"status snapshot is unreadable: {exc}"
+            ) from exc
+        pending: str | None = None
+        if snapshot.intake.pending_stop is not None:
+            pending = snapshot.intake.pending_stop.request_id
+        commands: list[StatusCommand] = []
+        # The producer serves oldest-first; the domain keeps newest first.
+        for record in reversed(snapshot.recent_commands):
+            try:
+                created = _parse_time(record.created_at)
+            except ValueError as exc:
+                raise HostError(
+                    "unavailable", f"status recent_commands unreadable: {exc}"
+                ) from exc
+            commands.append(
+                StatusCommand(
+                    kind=record.kind,
+                    request_id=record.request_id,
+                    acknowledgement=record.acknowledgement,
+                    created_at=created,
+                    repository=record.repository,
+                    arguments=dict(record.arguments),
+                )
+            )
+        has_retained = False
+        if (
+            snapshot.last_finished is not None
+            and snapshot.last_finished.attention_required
+        ):
+            has_retained = True
+        elif (
+            snapshot.instance.state == "recovering"
+            and snapshot.current_attempt is not None
+        ):
+            # A recovering engine holding its active Attempt only clears it
+            # through `recovery retry`/`release`; the snapshot carries no
+            # explicit retained flag, so the recovering-plus-active pair
+            # stands in for the Retained Attempt.
+            has_retained = True
+        return WorkerStatus(
+            intake=snapshot.intake.state,
+            instance_state=snapshot.instance.state,
+            has_attempt=snapshot.current_attempt is not None,
+            pending_stop=pending,
+            recent_commands=tuple(commands),
+            has_retained_attempt=has_retained,
+        )
+
+    def _command_from_record(self, record: dict[str, Any]) -> StatusCommand:
+        """Map one ``command`` result record to a domain StatusCommand."""
+        try:
+            kind_raw = record.get("kind")
+            request_raw = record.get("request_id")
+            ack_raw = record.get("acknowledgement")
+            created_raw = record.get("created_at")
+            repo_raw = record.get("repository", "")
+            args_raw = record.get("arguments", {})
+            if (
+                not isinstance(kind_raw, str)
+                or not isinstance(request_raw, str)
+                or not isinstance(ack_raw, str)
+                or not isinstance(created_raw, str)
+            ):
+                raise ValueError("command record is missing required strings")
+            created_at = _parse_time(created_raw)
+            repository = repo_raw if isinstance(repo_raw, str) else ""
+            arguments: dict[str, object] = (
+                dict(args_raw) if isinstance(args_raw, dict) else {}
+            )
+            return StatusCommand(
+                kind=kind_raw,
+                request_id=request_raw,
+                acknowledgement=ack_raw,
+                created_at=created_at,
+                repository=repository,
+                arguments=arguments,
+            )
+        except HostError:
+            raise
+        except Exception as exc:
+            raise HostError(
+                "unavailable", f"command record is unreadable: {exc}"
+            ) from exc
+
+    def _attempts_for_instance(
+        self, instance: contract_client.Instance
+    ) -> tuple[AttemptSummary, ...]:
+        """List Attempts online when running, offline when stopped."""
+        collected: list[AttemptSummary] = []
+        cursor: str | None = None
+        while True:
+            argv = ["attempts", "list"]
+            if cursor is not None:
+                argv += ["--before", cursor]
+            if instance.state == "running":
+                result_doc = self._read_online(instance, argv, "attempts-list")
+            else:
+                result_doc = self._read_offline(instance, argv, "attempts-list")
+            attempts_raw = result_doc.get("attempts")
+            if not isinstance(attempts_raw, list):
+                raise HostError("unavailable", "attempts list is unreadable")
+            for entry in attempts_raw:
+                if not isinstance(entry, dict):
+                    raise HostError("unavailable", "attempts list is unreadable")
+                collected.append(self._attempt_from_entry(entry))
+            next_cursor = result_doc.get("next_cursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                break
+            cursor = next_cursor
+        return tuple(collected)
+
+    def _attempt_from_entry(self, entry: dict[str, Any]) -> AttemptSummary:
+        """Map one contract AttemptSummary entry to a domain summary."""
+        try:
+            attempt_id_raw = entry.get("attempt_id")
+            if not isinstance(attempt_id_raw, str) or not attempt_id_raw:
+                raise ValueError("attempt_id must be a non-empty string")
+            finished_raw = entry.get("finished_at")
+            finished = finished_raw is not None
+            attention_raw = entry.get("attention_required", False)
+            attention = attention_raw is True
+            return AttemptSummary(
+                attempt_id=attempt_id_raw,
+                finished=finished,
+                attention_required=attention,
+            )
+        except Exception as exc:
+            raise HostError(
+                "unavailable", f"attempt entry is unreadable: {exc}"
+            ) from exc
+
+    def _mutate(
+        self, container_id: str, operation: str, request_id: str, expect_repo: str
+    ) -> None:
+        """Send one contract mutation with same-id retry on ambiguity."""
+        instance = self._resolve_instance(container_id)
+        if instance.state != "running":
+            raise HostError(
+                "rejected",
+                f"Worker {container_id} is stopped; "
+                f"mutations are never sent to a stopped instance.",
+                exit_code=1,
+            )
+        try:
+            identity_result = contract_client.invoke(
+                self._docker,
+                instance,
+                ["identity"],
+                timeout=contract_client.timeout_for("identity", self._timeout),
+            )
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        try:
+            identity_envelope = contract_client.interpret(identity_result)
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        if identity_envelope.get("ok") is not True:
+            _raise_for_envelope(identity_envelope, identity_result.exit_code)
+        identity_doc = identity_envelope["result"]
+        assert isinstance(identity_doc, dict)
+        try:
+            contract_client.ensure_mutation_allowed(identity_doc, None)
+        except contract_client.ClientError as exc:
+            raise HostError(
+                "incompatible", str(exc) or "mutation not allowed", exit_code=3
+            ) from exc
+        argv = [operation, "--request-id", request_id, "--expect-repo", expect_repo]
+        try:
+            _exec_result, envelope = contract_client.invoke_mutation_with_retry(
+                self._docker,
+                instance,
+                argv,
+                request_id,
+                timeout=contract_client.timeout_for(operation, self._timeout),
+            )
+        except contract_client.AmbiguousMutationError as exc:
+            raise HostError(
+                "unavailable",
+                f"ambiguous outcome for {request_id}: {exc}",
+                exit_code=exc.exit_code,
+            ) from exc
+        except Exception as exc:
+            raise _error_for_client(exc) from exc
+        if envelope.get("ok") is not True:
+            _raise_for_envelope(envelope, 1)
