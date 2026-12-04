@@ -356,7 +356,8 @@ class DockerContractHost:
             del self._queue_reads[read_id]
             raise QueueUnavailableError(
                 f"Queue read {read_id} timed out after "
-                f"{self._timeout * 2.0 + self._queue_timeout}s."
+                f"{self._timeout * 2.0 + self._queue_timeout}s.",
+                reason="timeout",
             )
         del self._queue_reads[read_id]
         if record.error is not None:

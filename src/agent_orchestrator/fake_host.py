@@ -338,7 +338,8 @@ class FakeHost:
             )
         if target.worker_name in self._unavailable:
             raise QueueUnavailableError(
-                f"Queue read unavailable for Worker {target.worker_name}."
+                f"Queue read unavailable for Worker {target.worker_name}.",
+                reason=self.queue_unavailable_reason(target.worker_name),
             )
         reading = self._queues.get(target.worker_name)
         if reading is None:

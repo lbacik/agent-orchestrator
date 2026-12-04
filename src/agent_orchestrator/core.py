@@ -3258,13 +3258,13 @@ class OrchestratorCore:
             )
             del self._queue_reads_in_flight[worker_name]
             return
-        except QueueUnavailableError:
+        except QueueUnavailableError as exc:
             self._queue_cache[worker_name] = _QueueEntry(
                 items=None,
                 complete=True,
                 read_at=None,
                 checked_at=now,
-                reason="unavailable",
+                reason=_queue_unavailable_reason(exc),
             )
             del self._queue_reads_in_flight[worker_name]
             return
@@ -3274,7 +3274,7 @@ class OrchestratorCore:
                 complete=True,
                 read_at=None,
                 checked_at=now,
-                reason="unavailable",
+                reason="unknown",
             )
             del self._queue_reads_in_flight[worker_name]
             return
@@ -3286,7 +3286,7 @@ class OrchestratorCore:
                     complete=True,
                     read_at=None,
                     checked_at=now,
-                    reason="unavailable",
+                    reason="timeout",
                 )
                 del self._queue_reads_in_flight[worker_name]
             return
