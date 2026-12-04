@@ -36,6 +36,10 @@ _Avoid_: total queue, workload
 A short-lived, read-only container of a stopped Worker's image that reads its Queue Count from the tracker without starting the engine or opening a Claim.
 _Avoid_: Offline Read (which is networkless and never reaches the tracker), dry run
 
+**Offline Read**:
+A networkless, read-only look at a stopped Worker's volume through its own image, without starting the engine or reaching the tracker.
+_Avoid_: Probe (which reaches the tracker), offline status
+
 **Priority**:
 The operator's integer rank of a Worker from 0 to 100, kept by Worker name; a higher value wins a slot first. A newly discovered Worker has Priority 50.
 _Avoid_: weight, order
@@ -55,6 +59,14 @@ _Avoid_: eviction, displacement
 **Hold**:
 A Worker's Intake closed by anyone other than RUN. RUN neither starts nor resumes a held Worker.
 _Avoid_: paused (a contract instance state), disabled
+
+**Needs attention**:
+A Worker that RUN leaves alone until an operator deals with it: it holds a Retained Attempt, is stopped with an unfinished Attempt, or is recovering.
+_Avoid_: broken, failed, unhealthy
+
+**Gate**:
+Whether a Worker is a Hold or Needs attention, as last read from its contract status and attempts. A Gate that cannot be read is unknown, and an unknown Gate is never clear: RUN does not start, resume or hand a slot to that Worker.
+_Avoid_: health, gate state
 
 **RUN**:
 The operator's persisted switch under which the Orchestrator manages the selected Workers within the Running limit. With RUN off (STOP) the Orchestrator only observes and logs.
