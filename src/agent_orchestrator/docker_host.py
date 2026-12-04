@@ -110,6 +110,28 @@ class _RunningQueueRead:
     error: BaseException | None = None
 
 
+@dataclass
+class _RunningStatusRead:
+    """One background status read and where its outcome lands."""
+
+    thread: threading.Thread
+    deadline: float
+    container_id: str
+    result: WorkerStatus | None = None
+    error: BaseException | None = None
+
+
+@dataclass
+class _RunningOfflineRead:
+    """One background Offline Read and where its outcome lands."""
+
+    thread: threading.Thread
+    deadline: float
+    container_id: str
+    result: tuple[AttemptSummary, ...] | None = None
+    error: BaseException | None = None
+
+
 def _parse_time(value: str) -> datetime:
     """Parse a contract ``Z`` timestamp into an aware datetime."""
     text = value.strip()
@@ -340,6 +362,9 @@ class DockerContractHost:
         self._queue_timeout = queue_timeout
         self._probes: dict[str, _RunningProbe] = {}
         self._queue_reads: dict[str, _RunningQueueRead] = {}
+        self._status_reads: dict[str, _RunningStatusRead] = {}
+        self._offline_reads: dict[str, _RunningOfflineRead] = {}
+        self._fleet_by_id: dict[str, contract_client.Instance] = {}
 
     @property
     def docker(self) -> str:
@@ -352,6 +377,8 @@ class DockerContractHost:
             fleet = contract_client.discover(self._docker, timeout=self._timeout)
         except Exception as exc:
             raise DockerUnreadableError(f"docker unavailable: {exc}") from exc
+        for instance in fleet.instances:
+            self._fleet_by_id[instance.container_id] = instance
         supported = str(CONTRACT_MAJOR)
         rows: list[DiscoveredContainer] = []
         for instance in fleet.instances:
@@ -368,6 +395,112 @@ class DockerContractHost:
             )
         rows.sort(key=lambda row: (row.worker_name, row.container_id))
         return rows
+
+    def _note_docker_state(self, container_id: str, state: str) -> None:
+        """Optimistically update the cached Fleet state after start/stop."""
+        cached = self._fleet_by_id.get(container_id)
+        if cached is None:
+            return
+        self._fleet_by_id[container_id] = contract_client.Instance(
+            name=cached.name,
+            container_id=cached.container_id,
+            backend=cached.backend,
+            contract=cached.contract,
+            exec_user=cached.exec_user,
+            state=state,
+        )
+
+    def start_status_read(self, container_id: str) -> str:
+        """Start a background status read, never blocking."""
+        read_id = f"sread-{uuid.uuid4().hex[:12]}"
+        deadline = (
+            time.monotonic() + self._timeout * 2.0 + self._queue_timeout
+        )
+        record = _RunningStatusRead(
+            thread=threading.Thread(daemon=True, target=lambda: None),
+            deadline=deadline,
+            container_id=container_id,
+        )
+
+        def _run() -> None:
+            try:
+                record.result = self.read_status(container_id)
+            except BaseException as exc:  # noqa: BLE001 - ferried to poll
+                record.error = exc
+
+        record.thread = threading.Thread(daemon=True, target=_run)
+        self._status_reads[read_id] = record
+        record.thread.start()
+        return read_id
+
+    def poll_status_read(self, read_id: str) -> WorkerStatus | None:
+        """Return a finished status read, or None while it runs."""
+        record = self._status_reads.get(read_id)
+        if record is None:
+            raise HostError("unavailable", f"Unknown status read: {read_id}.")
+        if record.thread.is_alive():
+            if time.monotonic() < record.deadline:
+                return None
+            del self._status_reads[read_id]
+            raise HostError(
+                "unavailable", f"Status read {read_id} timed out."
+            )
+        del self._status_reads[read_id]
+        if record.error is not None:
+            if isinstance(record.error, HostError):
+                raise record.error
+            raise HostError(
+                "unavailable", f"status read failed: {record.error}"
+            ) from record.error
+        assert record.result is not None
+        return record.result
+
+    def start_offline_read(self, container_id: str) -> str:
+        """Start a background Offline Read, never blocking."""
+        read_id = f"oread-{uuid.uuid4().hex[:12]}"
+        deadline = (
+            time.monotonic() + self._timeout * 2.0 + self._queue_timeout
+        )
+        record = _RunningOfflineRead(
+            thread=threading.Thread(daemon=True, target=lambda: None),
+            deadline=deadline,
+            container_id=container_id,
+        )
+
+        def _run() -> None:
+            try:
+                record.result = self.read_attempts_offline(container_id)
+            except BaseException as exc:  # noqa: BLE001 - ferried to poll
+                record.error = exc
+
+        record.thread = threading.Thread(daemon=True, target=_run)
+        self._offline_reads[read_id] = record
+        record.thread.start()
+        return read_id
+
+    def poll_offline_read(
+        self, read_id: str
+    ) -> tuple[AttemptSummary, ...] | None:
+        """Return a finished Offline Read, or None while it runs."""
+        record = self._offline_reads.get(read_id)
+        if record is None:
+            raise HostError("unavailable", f"Unknown offline read: {read_id}.")
+        if record.thread.is_alive():
+            if time.monotonic() < record.deadline:
+                return None
+            del self._offline_reads[read_id]
+            raise HostError(
+                "unavailable", f"Offline read {read_id} timed out."
+            )
+        del self._offline_reads[read_id]
+        if record.error is not None:
+            if isinstance(record.error, HostError):
+                raise record.error
+            raise HostError(
+                "unavailable", f"offline read failed: {record.error}"
+            ) from record.error
+        assert record.result is not None
+        return record.result
 
     def read_queue(self, container_id: str) -> QueueReading:
         """Read a running Worker's Queue Count online with ``queue list``.
@@ -497,6 +630,7 @@ class DockerContractHost:
                 f"docker start exited {completed.returncode}: {detail}",
                 exit_code=completed.returncode,
             )
+        self._note_docker_state(container_id, "running")
 
     def stop(self, container_id: str) -> None:
         """Stop one running container with Docker `stop`."""
@@ -524,6 +658,7 @@ class DockerContractHost:
                 f"docker stop exited {completed.returncode}: {detail}",
                 exit_code=completed.returncode,
             )
+        self._note_docker_state(container_id, "stopped")
 
     def negotiate(self, container_id: str) -> None:
         """Check contract negotiation of one running container.
@@ -798,11 +933,28 @@ class DockerContractHost:
     def _resolve_instance(
         self, container_id: str
     ) -> contract_client.Instance:
-        """Find one Fleet member by container id, or raise a domain outcome."""
+        """Find one Fleet member by container id, or raise a domain outcome.
+
+        Reuses the cycle's discovery result so gate refreshes never run a
+        second discovery per Worker; only a cache miss rediscovers.
+        """
+        cached = self._fleet_by_id.get(container_id)
+        if cached is not None:
+            if cached.contract != str(CONTRACT_MAJOR):
+                raise HostError(
+                    "incompatible",
+                    f"Worker {container_id} speaks contract "
+                    f"{cached.contract!r}; this client speaks "
+                    f"{CONTRACT_MAJOR}.",
+                    exit_code=3,
+                )
+            return cached
         try:
             fleet = contract_client.discover(self._docker, timeout=self._timeout)
         except Exception as exc:
             raise DockerUnreadableError(f"docker unavailable: {exc}") from exc
+        for instance in fleet.instances:
+            self._fleet_by_id[instance.container_id] = instance
         for candidate in fleet.instances:
             if candidate.container_id == container_id:
                 if candidate.contract != str(CONTRACT_MAJOR):

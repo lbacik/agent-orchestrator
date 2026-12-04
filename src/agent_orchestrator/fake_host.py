@@ -33,6 +33,14 @@ class _QueueReadRecord:
     container_id: str
 
 
+@dataclass
+class _GateReadRecord:
+    """One started gate read that has not been polled to completion yet."""
+
+    worker_name: str
+    container_id: str
+
+
 class FakeHost:
     """In-memory Host for tests and local runs. Records discovery calls."""
 
@@ -91,6 +99,14 @@ class FakeHost:
         self._active_queue_reads: dict[str, _QueueReadRecord] = {}
         self.hold_queue_reads: bool = False
         self._hung_queues: set[str] = set()
+        self._status_read_seq: int = 0
+        self._active_status_reads: dict[str, _GateReadRecord] = {}
+        self.hold_status_reads: bool = False
+        self._hung_status: set[str] = set()
+        self._offline_read_seq: int = 0
+        self._active_offline_reads: dict[str, _GateReadRecord] = {}
+        self.hold_offline_reads: bool = False
+        self._hung_offline: set[str] = set()
         # Drain rotation state per Worker name.
         self._intakes: dict[str, str] = {}
         self._instance_states: dict[str, str] = {}
@@ -360,6 +376,120 @@ class FakeHost:
         if reading is None:
             return QueueReading(items=(), complete=True)
         return reading
+
+    def set_status_hung(self, worker_name: str, hung: bool = True) -> None:
+        """Make background status reads for one Worker hang until cleared."""
+        if hung:
+            self._hung_status.add(worker_name)
+        else:
+            self._hung_status.discard(worker_name)
+
+    def set_offline_hung(self, worker_name: str, hung: bool = True) -> None:
+        """Make background Offline Reads for one Worker hang until cleared."""
+        if hung:
+            self._hung_offline.add(worker_name)
+        else:
+            self._hung_offline.discard(worker_name)
+
+    def start_status_read(self, container_id: str) -> str:
+        """Start a non-blocking status read."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "unavailable", f"Unknown container: {container_id}."
+            )
+        self.status_reads.append(container_id)
+        self.calls.append(("status", container_id))
+        self.call_order.append(("status", container_id))
+        self._status_read_seq += 1
+        read_id = f"sread-{self._status_read_seq}"
+        self._active_status_reads[read_id] = _GateReadRecord(
+            worker_name=target.worker_name, container_id=container_id
+        )
+        return read_id
+
+    def poll_status_read(self, read_id: str) -> WorkerStatus | None:
+        """Return a started status read's result, or None while it hangs."""
+        record = self._active_status_reads.get(read_id)
+        if record is None:
+            raise HostError("unavailable", f"Unknown status read: {read_id}.")
+        if self.hold_status_reads or record.worker_name in self._hung_status:
+            return None
+        del self._active_status_reads[read_id]
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == record.container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "unavailable", f"Unknown container: {record.container_id}."
+            )
+        worker_name = target.worker_name
+        self._ensure_drain_state(worker_name, target.docker_state)
+        attempt = self._attempts.get(worker_name)
+        return WorkerStatus(
+            intake=self._intakes.get(worker_name, "open"),
+            instance_state=self._instance_states.get(worker_name, "idle"),
+            has_attempt=attempt is not None,
+            pending_stop=self._pending_stop.get(worker_name),
+            recent_commands=tuple(self._recent.get(worker_name, [])[:20]),
+            has_retained_attempt=bool(self._retained.get(worker_name, False)),
+            repository=self.repository_for(worker_name),
+        )
+
+    def start_offline_read(self, container_id: str) -> str:
+        """Start a non-blocking Offline Read."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "attempts-failed", f"Unknown container: {container_id}."
+            )
+        self.attempt_reads.append(container_id)
+        self.calls.append(("attempts", container_id))
+        self.call_order.append(("attempts", container_id))
+        self._offline_read_seq += 1
+        read_id = f"oread-{self._offline_read_seq}"
+        self._active_offline_reads[read_id] = _GateReadRecord(
+            worker_name=target.worker_name, container_id=container_id
+        )
+        return read_id
+
+    def poll_offline_read(
+        self, read_id: str
+    ) -> tuple[AttemptSummary, ...] | None:
+        """Return a started Offline Read's result, or None while it hangs."""
+        record = self._active_offline_reads.get(read_id)
+        if record is None:
+            raise HostError("unavailable", f"Unknown offline read: {read_id}.")
+        if self.hold_offline_reads or record.worker_name in self._hung_offline:
+            return None
+        del self._active_offline_reads[read_id]
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == record.container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "attempts-failed", f"Unknown container: {record.container_id}."
+            )
+        worker_name = target.worker_name
+        self._ensure_drain_state(worker_name, target.docker_state)
+        if record.container_id in self.fail_offline_attempts:
+            raise HostError(
+                "attempts-failed",
+                f"Fake offline attempts failed: {record.container_id}.",
+            )
+        return tuple(self._offline_attempts.get(worker_name, ()))
 
     def set_start_failure(
         self, container_id: str, exit_code: int = 1, error: str | None = None
