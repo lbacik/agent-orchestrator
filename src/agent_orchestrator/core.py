@@ -1,6 +1,7 @@
 """Orchestrator core: reconciliation cycle and Worker-rows views."""
 
 import re
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -53,6 +54,9 @@ QUEUE_STALE_SECONDS = 600.0
 # aligned with the refresh throttle so a hung read times out by next due.
 ONLINE_QUEUE_BUDGET_SECONDS = 60.0
 PROBE_REFRESH_SECONDS = 120.0
+# Budget for one background gate read (status or Offline Read); a hung
+# read stays unknown past its budget and is never read as healthy.
+GATE_BUDGET_SECONDS = 60.0
 
 HOST_QUEUE_REASONS: tuple[str, ...] = ("instance_running", "timeout", "docker")
 
@@ -138,6 +142,26 @@ class _QueueReadInFlight:
     started_at: datetime
 
 
+@dataclass
+class _GateReadInFlight:
+    """One gate read (status or Offline Read) running in the background."""
+
+    read_id: str
+    container_id: str
+    started_at: datetime
+
+
+@dataclass
+class _GateThreadInFlight:
+    """Fallback thread for a Host without background gate reads."""
+
+    thread: threading.Thread
+    container_id: str
+    started_at: datetime
+    result: Any = None
+    error: BaseException | None = None
+
+
 @dataclass(frozen=True)
 class WorkerRow:
     """One Inventory row: a Worker with its engine, Docker state and settings."""
@@ -203,6 +227,14 @@ class OrchestratorCore:
         self._probe_last_start: dict[str, datetime] = {}
         self._probe_cursor: str | None = None
         self._queue_reads_in_flight: dict[str, _QueueReadInFlight] = {}
+        self._gate_status: dict[str, WorkerStatus] = {}
+        self._gate_status_container: dict[str, str] = {}
+        self._gate_offline: dict[str, tuple[AttemptSummary, ...]] = {}
+        self._gate_offline_container: dict[str, str] = {}
+        self._status_reads_in_flight: dict[str, _GateReadInFlight] = {}
+        self._offline_reads_in_flight: dict[str, _GateReadInFlight] = {}
+        self._status_threads: dict[str, _GateThreadInFlight] = {}
+        self._offline_threads: dict[str, _GateThreadInFlight] = {}
         self._drains: dict[str, _Drain] = {}
         self._run_closed: set[str] = set()
         self._holds: dict[str, bool] = {}
@@ -850,6 +882,9 @@ class OrchestratorCore:
                     worker_name, "needs-attention", {"reason": attention}
                 )
                 continue
+            if self._gate_unknown(worker_name):
+                self._log_skip(worker_name, "gate-unknown", {})
+                continue
             if self._is_backed_off(worker_name, now):
                 settings = self._store.get_worker(worker_name)
                 assert settings is not None
@@ -904,6 +939,9 @@ class OrchestratorCore:
                 self._log_skip(
                     worker_name, "needs-attention", {"reason": attention_cand}
                 )
+                continue
+            if self._gate_unknown(worker_name):
+                self._log_skip(worker_name, "gate-unknown", {})
                 continue
             if free <= 0:
                 uncovered_set = uncovered.get(worker_name)
@@ -968,29 +1006,13 @@ class OrchestratorCore:
                     outcome="failed",
                 )
                 continue
-            try:
-                fresh = list(self._host.discover())
-            except HostError as exc:
-                self._discovery_error = exc.outcome
-                self._log_docker_unreadable(exc.outcome)
-                return
-            self._discovery_error = None
-            self._containers = fresh
-            for item in self._containers:
-                self._store.ensure_worker(item.worker_name, item.engine)
-                if item.docker_state == "running":
-                    self._store.record_running(item.worker_name, self._now())
-            confirmed = any(
-                item.container_id == container.container_id
-                and item.docker_state == "running"
-                for item in self._containers
-            )
+            self._note_container_state(container.container_id, "running")
+            self._store.ensure_worker(container.worker_name, container.engine)
+            self._store.record_running(worker_name, self._now())
+            self._invalidate_gate(worker_name)
+            confirmed = True
             # Refresh grouping for the remaining candidates.
-            refreshed: dict[str, list[DiscoveredContainer]] = {}
-            for item in self._containers:
-                refreshed.setdefault(item.worker_name, []).append(item)
-            grouped = refreshed
-            present = set(grouped)
+            grouped, present = self._regroup_containers()
             free = limit - sum(
                 1 for item in self._containers if item.docker_state == "running"
             )
@@ -1049,21 +1071,12 @@ class OrchestratorCore:
                             pass
                         else:
                             self._run_stopped.add(worker_name)
-                        try:
-                            refreshed_stop = list(self._host.discover())
-                        except HostError as exc2:
-                            self._discovery_error = exc2.outcome
-                            self._log_docker_unreadable(exc2.outcome)
-                            return
-                        self._discovery_error = None
-                        self._containers = refreshed_stop
-                        for item in self._containers:
-                            self._store.ensure_worker(item.worker_name, item.engine)
-                        regrouped: dict[str, list[DiscoveredContainer]] = {}
-                        for item in self._containers:
-                            regrouped.setdefault(item.worker_name, []).append(item)
-                        grouped = regrouped
-                        present = set(grouped)
+                            self._note_container_state(
+                                container.container_id, "stopped"
+                            )
+                            self._invalidate_gate(worker_name)
+                            self._sync_gate_for_worker(worker_name, container)
+                        grouped, present = self._regroup_containers()
                         free = limit - sum(
                             1
                             for item in self._containers
@@ -1210,28 +1223,210 @@ class OrchestratorCore:
         uncovered = uncovered_by_rank(ranked_names, queues)
         return grouped, ranked_names, uncovered
 
-    def _read_intake(self, container_id: str) -> str:
-        """Return the Intake state for one container, defaulting to open."""
-        read_status = getattr(self._host, "read_status", None)
-        if read_status is None:
-            return "open"
+    def _container_for_id(self, container_id: str) -> DiscoveredContainer | None:
+        """Return the current Inventory entry for one container id."""
+        for item in self._containers:
+            if item.container_id == container_id:
+                return item
+        return None
+
+    def _note_container_state(self, container_id: str, docker_state: str) -> None:
+        """Optimistically update one container after a Docker start/stop.
+
+        Keeps the cycle to a single discovery: the fresh state is confirmed
+        on the next cycle's discovery instead of rediscovering mid-cycle.
+        """
+        updated: list[DiscoveredContainer] = []
+        for item in self._containers:
+            if item.container_id == container_id:
+                updated.append(
+                    DiscoveredContainer(
+                        container_id=item.container_id,
+                        worker_name=item.worker_name,
+                        engine=item.engine,
+                        docker_state=docker_state,  # type: ignore[arg-type]
+                        capabilities=item.capabilities,
+                        exit_code=item.exit_code,
+                        exit_error=item.exit_error,
+                    )
+                )
+            else:
+                updated.append(item)
+        self._containers = updated
+
+    def _regroup_containers(
+        self,
+    ) -> tuple[dict[str, list[DiscoveredContainer]], set[str]]:
+        """Rebuild grouping and presence from the current Inventory."""
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for item in self._containers:
+            grouped.setdefault(item.worker_name, []).append(item)
+        return grouped, set(grouped)
+
+    def _cached_status_for_worker(
+        self, worker_name: str, container_id: str | None = None
+    ) -> WorkerStatus | None:
+        """Return the last known status when the container still matches."""
+        status = self._gate_status.get(worker_name)
+        if status is None:
+            return None
+        if container_id is not None:
+            if self._gate_status_container.get(worker_name) != container_id:
+                return None
+        return status
+
+    def _cached_offline_for_worker(
+        self, worker_name: str, container_id: str | None = None
+    ) -> tuple[AttemptSummary, ...] | None:
+        """Return the last known Offline Read when the container matches."""
+        offline = self._gate_offline.get(worker_name)
+        if offline is None:
+            return None
+        if container_id is not None:
+            if self._gate_offline_container.get(worker_name) != container_id:
+                return None
+        return offline
+
+    def _invalidate_gate(self, worker_name: str) -> None:
+        """Forget cached gates and in-flights after a mutation."""
+        self._gate_status.pop(worker_name, None)
+        self._gate_status_container.pop(worker_name, None)
+        self._gate_offline.pop(worker_name, None)
+        self._gate_offline_container.pop(worker_name, None)
+        self._status_reads_in_flight.pop(worker_name, None)
+        self._offline_reads_in_flight.pop(worker_name, None)
+        self._status_threads.pop(worker_name, None)
+        self._offline_threads.pop(worker_name, None)
+
+    def _sync_gate_for_worker(
+        self, worker_name: str, container: DiscoveredContainer
+    ) -> None:
+        """Refresh one Worker's gate synchronously after its own mutation.
+
+        Only the mutated Worker is read, so a slow host delays the cycle
+        once instead of once per Worker. A hung read leaves the gate
+        unknown instead of blocking forever.
+        """
+        starter = getattr(self._host, "start_status_read", None)
+        poller = getattr(self._host, "poll_status_read", None)
+        # Prefer the background pair with an immediate poll so Fake Hosts
+        # answer without blocking and Docker Hosts reuse the fleet cache.
+        # Fall back to the blocking read for Hosts without the pair.
         try:
-            status: WorkerStatus = read_status(container_id)
+            if callable(starter) and callable(poller):
+                read_id = starter(container.container_id)
+                try:
+                    result = poller(read_id)
+                except Exception:
+                    return
+                if result is not None:
+                    self._gate_status[worker_name] = result
+                    self._gate_status_container[worker_name] = (
+                        container.container_id
+                    )
+            else:
+                reader = getattr(self._host, "read_status", None)
+                if reader is not None:
+                    try:
+                        result2 = reader(container.container_id)
+                    except Exception:
+                        return
+                    if isinstance(result2, WorkerStatus):
+                        self._gate_status[worker_name] = result2
+                        self._gate_status_container[worker_name] = (
+                            container.container_id
+                        )
         except Exception:
-            return "open"
-        intake = getattr(status, "intake", "open")
+            return
+        try:
+            starter_o = getattr(self._host, "start_offline_read", None)
+            poller_o = getattr(self._host, "poll_offline_read", None)
+            if callable(starter_o) and callable(poller_o):
+                read_id_o = starter_o(container.container_id)
+                try:
+                    result_o = poller_o(read_id_o)
+                except Exception:
+                    return
+                if result_o is not None:
+                    try:
+                        items = tuple(result_o)
+                    except TypeError:
+                        return
+                    self._gate_offline[worker_name] = items
+                    self._gate_offline_container[worker_name] = (
+                        container.container_id
+                    )
+            else:
+                for attr in (
+                    "read_attempts_offline",
+                    "read_attempts",
+                    "list_attempts",
+                ):
+                    reader_o = getattr(self._host, attr, None)
+                    if reader_o is None:
+                        continue
+                    try:
+                        result_o2 = reader_o(container.container_id)
+                    except Exception:
+                        return
+                    if result_o2 is None:
+                        return
+                    try:
+                        items2 = tuple(result_o2)
+                    except TypeError:
+                        return
+                    self._gate_offline[worker_name] = items2
+                    self._gate_offline_container[worker_name] = (
+                        container.container_id
+                    )
+                    break
+        except Exception:
+            return
+
+    def _gate_unknown(self, worker_name: str) -> bool:
+        """Return True when a Worker's gate has never been read."""
+        container: DiscoveredContainer | None = None
+        for item in self._containers:
+            if item.worker_name == worker_name:
+                if container is not None:
+                    return False
+                container = item
+        if container is None:
+            return False
+        if self._cached_status_for_worker(worker_name, container.container_id) is None:
+            return True
+        if container.docker_state == "stopped":
+            if (
+                self._cached_offline_for_worker(worker_name, container.container_id)
+                is None
+            ):
+                return True
+        return False
+
+    def _read_intake(self, container_id: str) -> str:
+        """Return the last known Intake state, or unknown when unread."""
+        container = self._container_for_id(container_id)
+        if container is None:
+            return "unknown"
+        status = self._cached_status_for_worker(
+            container.worker_name, container.container_id
+        )
+        if status is None:
+            return "unknown"
+        intake = getattr(status, "intake", "unknown")
         if isinstance(intake, str) and intake in ("open", "closed"):
             return intake
-        return "open"
+        return "unknown"
 
     def _is_run_owned(self, container_id: str) -> bool:
         """Return True when RUN itself closed the Intake (orch- request)."""
-        read_status = getattr(self._host, "read_status", None)
-        if read_status is None:
+        container = self._container_for_id(container_id)
+        if container is None:
             return False
-        try:
-            status: WorkerStatus = read_status(container_id)
-        except Exception:
+        status = self._cached_status_for_worker(
+            container.worker_name, container.container_id
+        )
+        if status is None:
             return False
         newest = self._newest_stop_resume(status)
         if newest is None:
@@ -2283,12 +2478,11 @@ class OrchestratorCore:
                 return "superseded"
             if self._attention_reason(drain.successor) is not None:
                 return "superseded"
-        read_status = getattr(self._host, "read_status", None)
-        if read_status is None:
+        victim_container = self._container_for_id(drain.victim_container_id)
+        if victim_container is None:
             return "waiting"
-        try:
-            status: WorkerStatus = read_status(drain.victim_container_id)
-        except Exception:
+        status = self._read_gate_status(victim_container)
+        if status is None:
             return "waiting"
         newest = self._newest_stop_resume(status)
         if newest is None or newest.request_id != drain.request_id:
@@ -2314,23 +2508,20 @@ class OrchestratorCore:
     def _read_gate_status(
         self, container: DiscoveredContainer
     ) -> WorkerStatus | None:
-        """Return the status snapshot for gate checks, or None when unknown."""
-        read_status = getattr(self._host, "read_status", None)
-        if read_status is None:
-            return None
-        try:
-            return read_status(container.container_id)  # type: ignore[no-any-return]
-        except Exception:
-            return None
+        """Return the last known status snapshot, or None when unknown."""
+        return self._cached_status_for_worker(
+            container.worker_name, container.container_id
+        )
 
     def _expect_repo_for(self, container_id: str) -> str | None:
         """Return the Worker's own repository from its status, if known."""
-        read_status = getattr(self._host, "read_status", None)
-        if read_status is None:
+        container = self._container_for_id(container_id)
+        if container is None:
             return None
-        try:
-            status: WorkerStatus = read_status(container_id)
-        except Exception:
+        status = self._cached_status_for_worker(
+            container.worker_name, container.container_id
+        )
+        if status is None:
             return None
         repository = getattr(status, "repository", "")
         if isinstance(repository, str) and repository:
@@ -2340,22 +2531,10 @@ class OrchestratorCore:
     def _read_offline_attempts(
         self, container: DiscoveredContainer
     ) -> tuple[AttemptSummary, ...] | None:
-        """Return the Offline Read `attempts list`, or None when unknown."""
-        for attr in ("read_attempts_offline", "read_attempts", "list_attempts"):
-            reader = getattr(self._host, attr, None)
-            if reader is None:
-                continue
-            try:
-                result = reader(container.container_id)
-            except Exception:
-                return None
-            if result is None:
-                return None
-            try:
-                return tuple(result)
-            except TypeError:
-                return None
-        return None
+        """Return the last known Offline Read, or None when unknown."""
+        return self._cached_offline_for_worker(
+            container.worker_name, container.container_id
+        )
 
     def _hold_reason_for_status(self, status: WorkerStatus) -> str | None:
         """Return the Hold reason for a closed Intake, or None when not held."""
@@ -2428,8 +2607,245 @@ class OrchestratorCore:
         _ = worker_name
         return None
 
-    def _refresh_gate_states(self) -> None:
-        """Refresh Hold and needs-attention maps from fresh discovery."""
+    def _drop_stale_gate_state(
+        self, grouped: dict[str, list[DiscoveredContainer]]
+    ) -> None:
+        """Forget caches and in-flights for gone or recreated Workers."""
+        alive: dict[str, str] = {}
+        for worker_name, matches in grouped.items():
+            if len(matches) == 1:
+                alive[worker_name] = matches[0].container_id
+        for worker_name in list(self._gate_status):
+            if alive.get(worker_name) != self._gate_status_container.get(
+                worker_name
+            ):
+                self._gate_status.pop(worker_name, None)
+                self._gate_status_container.pop(worker_name, None)
+        for worker_name in list(self._gate_offline):
+            if alive.get(worker_name) != self._gate_offline_container.get(
+                worker_name
+            ):
+                self._gate_offline.pop(worker_name, None)
+                self._gate_offline_container.pop(worker_name, None)
+        for worker_name in list(self._status_reads_in_flight):
+            status_flight = self._status_reads_in_flight[worker_name]
+            if alive.get(worker_name) != status_flight.container_id:
+                self._status_reads_in_flight.pop(worker_name, None)
+        for worker_name in list(self._offline_reads_in_flight):
+            offline_flight = self._offline_reads_in_flight[worker_name]
+            if alive.get(worker_name) != offline_flight.container_id:
+                self._offline_reads_in_flight.pop(worker_name, None)
+        for worker_name in list(self._status_threads):
+            status_thread = self._status_threads[worker_name]
+            if alive.get(worker_name) != status_thread.container_id:
+                self._status_threads.pop(worker_name, None)
+        for worker_name in list(self._offline_threads):
+            offline_thread = self._offline_threads[worker_name]
+            if alive.get(worker_name) != offline_thread.container_id:
+                self._offline_threads.pop(worker_name, None)
+
+    def _start_gate_read(
+        self, kind: str, worker_name: str, container: DiscoveredContainer
+    ) -> None:
+        """Start one background gate read, never blocking the cycle."""
+        now = self._now()
+        if kind == "status":
+            starter = getattr(self._host, "start_status_read", None)
+            if callable(starter):
+                try:
+                    read_id = starter(container.container_id)
+                except Exception:
+                    return
+                self._status_reads_in_flight[worker_name] = _GateReadInFlight(
+                    read_id=read_id,
+                    container_id=container.container_id,
+                    started_at=now,
+                )
+                return
+            # Fallback for Hosts with only blocking reads: run on a thread.
+            reader = getattr(self._host, "read_status", None)
+            if reader is None:
+                return
+            holder: _GateThreadInFlight = _GateThreadInFlight(
+                thread=threading.Thread(daemon=True, target=lambda: None),
+                container_id=container.container_id,
+                started_at=now,
+            )
+
+            def _run() -> None:
+                try:
+                    holder.result = reader(container.container_id)
+                except BaseException as exc:  # noqa: BLE001 - ferried to poll
+                    holder.error = exc
+
+            holder.thread = threading.Thread(daemon=True, target=_run)
+            self._status_threads[worker_name] = holder
+            holder.thread.start()
+            return
+        starter_off = getattr(self._host, "start_offline_read", None)
+        if callable(starter_off):
+            try:
+                read_id = starter_off(container.container_id)
+            except Exception:
+                return
+            self._offline_reads_in_flight[worker_name] = _GateReadInFlight(
+                read_id=read_id,
+                container_id=container.container_id,
+                started_at=now,
+            )
+            return
+        reader_off = None
+        for attr in ("read_attempts_offline", "read_attempts", "list_attempts"):
+            candidate = getattr(self._host, attr, None)
+            if candidate is not None:
+                reader_off = candidate
+                break
+        if reader_off is None:
+            return
+        holder_off: _GateThreadInFlight = _GateThreadInFlight(
+            thread=threading.Thread(daemon=True, target=lambda: None),
+            container_id=container.container_id,
+            started_at=now,
+        )
+
+        def _run_off() -> None:
+            try:
+                result = reader_off(container.container_id)
+                if result is None:
+                    holder_off.result = None
+                else:
+                    holder_off.result = tuple(result)
+            except BaseException as exc:  # noqa: BLE001 - ferried to poll
+                holder_off.error = exc
+
+        holder_off.thread = threading.Thread(daemon=True, target=_run_off)
+        self._offline_threads[worker_name] = holder_off
+        holder_off.thread.start()
+
+    def _poll_gate_read(
+        self, kind: str, worker_name: str, container: DiscoveredContainer
+    ) -> None:
+        """Collect one background gate read without ever blocking."""
+        now = self._now()
+        if kind == "status":
+            flight = self._status_reads_in_flight.get(worker_name)
+            if flight is not None:
+                if flight.container_id != container.container_id:
+                    self._status_reads_in_flight.pop(worker_name, None)
+                else:
+                    poller = getattr(self._host, "poll_status_read", None)
+                    if not callable(poller):
+                        self._status_reads_in_flight.pop(worker_name, None)
+                    else:
+                        try:
+                            result = poller(flight.read_id)
+                        except Exception:
+                            self._status_reads_in_flight.pop(worker_name, None)
+                            return
+                        if result is None:
+                            elapsed = (now - flight.started_at).total_seconds()
+                            if elapsed >= GATE_BUDGET_SECONDS:
+                                self._status_reads_in_flight.pop(worker_name, None)
+                            return
+                        self._gate_status[worker_name] = result
+                        self._gate_status_container[worker_name] = (
+                            container.container_id
+                        )
+                        self._status_reads_in_flight.pop(worker_name, None)
+                        return
+            thread_flight = self._status_threads.get(worker_name)
+            if thread_flight is not None:
+                if thread_flight.container_id != container.container_id:
+                    self._status_threads.pop(worker_name, None)
+                    return
+                if thread_flight.thread.is_alive():
+                    elapsed = (now - thread_flight.started_at).total_seconds()
+                    if elapsed >= GATE_BUDGET_SECONDS:
+                        self._status_threads.pop(worker_name, None)
+                    return
+                error = thread_flight.error
+                result_t = thread_flight.result
+                self._status_threads.pop(worker_name, None)
+                if error is not None or result_t is None:
+                    return
+                if not isinstance(result_t, WorkerStatus):
+                    return
+                self._gate_status[worker_name] = result_t
+                self._gate_status_container[worker_name] = container.container_id
+            return
+        flight_o = self._offline_reads_in_flight.get(worker_name)
+        if flight_o is not None:
+            if flight_o.container_id != container.container_id:
+                self._offline_reads_in_flight.pop(worker_name, None)
+            else:
+                poller_o = getattr(self._host, "poll_offline_read", None)
+                if not callable(poller_o):
+                    self._offline_reads_in_flight.pop(worker_name, None)
+                else:
+                    try:
+                        result_o = poller_o(flight_o.read_id)
+                    except Exception:
+                        self._offline_reads_in_flight.pop(worker_name, None)
+                        return
+                    if result_o is None:
+                        elapsed = (now - flight_o.started_at).total_seconds()
+                        if elapsed >= GATE_BUDGET_SECONDS:
+                            self._offline_reads_in_flight.pop(worker_name, None)
+                        return
+                    try:
+                        items = tuple(result_o)
+                    except TypeError:
+                        self._offline_reads_in_flight.pop(worker_name, None)
+                        return
+                    self._gate_offline[worker_name] = items
+                    self._gate_offline_container[worker_name] = (
+                        container.container_id
+                    )
+                    self._offline_reads_in_flight.pop(worker_name, None)
+                    return
+        thread_off = self._offline_threads.get(worker_name)
+        if thread_off is not None:
+            if thread_off.container_id != container.container_id:
+                self._offline_threads.pop(worker_name, None)
+                return
+            if thread_off.thread.is_alive():
+                elapsed = (now - thread_off.started_at).total_seconds()
+                if elapsed >= GATE_BUDGET_SECONDS:
+                    self._offline_threads.pop(worker_name, None)
+                return
+            error_o = thread_off.error
+            result_to = thread_off.result
+            self._offline_threads.pop(worker_name, None)
+            if error_o is not None or result_to is None:
+                return
+            try:
+                items_o = tuple(result_to)
+            except TypeError:
+                return
+            self._gate_offline[worker_name] = items_o
+            self._gate_offline_container[worker_name] = container.container_id
+
+    def _pump_gate_reads(self) -> None:
+        """Start and collect background gate reads without blocking."""
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        self._drop_stale_gate_state(grouped)
+        for worker_name, matches in grouped.items():
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if worker_name not in self._status_reads_in_flight:
+                if worker_name not in self._status_threads:
+                    self._start_gate_read("status", worker_name, container)
+            if worker_name not in self._offline_reads_in_flight:
+                if worker_name not in self._offline_threads:
+                    self._start_gate_read("offline", worker_name, container)
+            self._poll_gate_read("status", worker_name, container)
+            self._poll_gate_read("offline", worker_name, container)
+
+    def _recompute_gate_maps(self) -> None:
+        """Recompute Hold and needs-attention maps from the last known gates."""
         grouped: dict[str, list[DiscoveredContainer]] = {}
         for container in self._containers:
             grouped.setdefault(container.worker_name, []).append(container)
@@ -2442,6 +2858,22 @@ class OrchestratorCore:
             container = matches[0]
             status = self._read_gate_status(container)
             if status is None:
+                # Unknown gates can still need attention via the Offline
+                # Read alone for stopped Workers.
+                if container.docker_state == "stopped":
+                    offline = self._read_offline_attempts(container)
+                    if offline is not None:
+                        for entry in offline:
+                            if bool(
+                                getattr(entry, "attention_required", False)
+                            ):
+                                needs[worker_name] = "retained-attempt"
+                                break
+                        else:
+                            for entry in offline:
+                                if not bool(getattr(entry, "finished", True)):
+                                    needs[worker_name] = "unfinished-attempt"
+                                    break
                 continue
             hold_reason = self._hold_reason_for_status(status)
             if hold_reason is not None:
@@ -2452,32 +2884,20 @@ class OrchestratorCore:
             )
             if attention is not None:
                 needs[worker_name] = attention
-        # Stopped singletons without a status snapshot can still need
-        # attention through the Offline Read alone.
-        for worker_name, matches in grouped.items():
-            if len(matches) != 1 or worker_name in needs:
-                continue
-            container = matches[0]
-            if container.docker_state != "stopped":
-                continue
-            read_status = getattr(self._host, "read_status", None)
-            if read_status is not None:
-                continue
-            offline = self._read_offline_attempts(container)
-            if offline is None:
-                continue
-            for entry in offline:
-                if bool(getattr(entry, "attention_required", False)):
-                    needs[worker_name] = "retained-attempt"
-                    break
-            else:
-                for entry in offline:
-                    if not bool(getattr(entry, "finished", True)):
-                        needs[worker_name] = "unfinished-attempt"
-                        break
         self._holds = holds
         self._hold_reasons = hold_reasons
         self._needs_attention = needs
+
+    def _refresh_gate_states(self) -> None:
+        """Refresh Hold and needs-attention maps without blocking cycle().
+
+        Starts background status and Offline Reads for Workers without a
+        cached gate, polls every in-flight read without waiting, and acts
+        on the last known gate. A gate that cannot be read stays unknown
+        and is never treated as healthy.
+        """
+        self._pump_gate_reads()
+        self._recompute_gate_maps()
 
     def _is_hold(self, worker_name: str) -> bool:
         """Return True when the Worker is a Hold."""
@@ -2571,19 +2991,9 @@ class OrchestratorCore:
                 outcome="failed",
             )
             return
-        try:
-            fresh = list(self._host.discover())
-        except HostError as exc:
-            self._discovery_error = exc.outcome
-            self._log_docker_unreadable(exc.outcome)
-            return
-        self._discovery_error = None
-        self._containers = fresh
-        for item in self._containers:
-            self._store.ensure_worker(item.worker_name, item.engine)
-            if item.docker_state == "running":
-                self._store.record_running(item.worker_name, self._now())
-        self._refresh_gate_states()
+        self._note_container_state(victim.container_id, "stopped")
+        self._invalidate_gate(victim_name)
+        self._recompute_gate_maps()
         self._log_run(
             worker_name=victim_name,
             action="docker-stop",
@@ -2666,23 +3076,12 @@ class OrchestratorCore:
                 )
                 self._drain_pop(drain)
                 return
-            try:
-                fresh = list(self._host.discover())
-            except HostError as exc2:
-                self._discovery_error = exc2.outcome
-                self._log_docker_unreadable(exc2.outcome)
-                return
-            self._discovery_error = None
-            self._containers = fresh
-            for item in self._containers:
-                self._store.ensure_worker(item.worker_name, item.engine)
-                if item.docker_state == "running":
-                    self._store.record_running(item.worker_name, self._now())
-            exited = any(
-                item.container_id == victim_only.container_id
-                and item.docker_state == "stopped"
-                for item in self._containers
+            self._note_container_state(victim_only.container_id, "stopped")
+            self._store.ensure_worker(
+                victim_only.worker_name, victim_only.engine
             )
+            self._invalidate_gate(drain.victim)
+            exited = True
             if not exited:
                 self._log_rotation(
                     operation_id=drain.operation_id,
@@ -2767,23 +3166,10 @@ class OrchestratorCore:
             )
             self._drain_pop(drain)
             return
-        try:
-            fresh = list(self._host.discover())
-        except HostError as exc:
-            self._discovery_error = exc.outcome
-            self._log_docker_unreadable(exc.outcome)
-            return
-        self._discovery_error = None
-        self._containers = fresh
-        for item in self._containers:
-            self._store.ensure_worker(item.worker_name, item.engine)
-            if item.docker_state == "running":
-                self._store.record_running(item.worker_name, self._now())
-        exited = any(
-            item.container_id == victim.container_id
-            and item.docker_state == "stopped"
-            for item in self._containers
-        )
+        self._note_container_state(victim.container_id, "stopped")
+        self._store.ensure_worker(victim.worker_name, victim.engine)
+        self._invalidate_gate(drain.victim)
+        exited = True
         if not exited:
             self._log_rotation(
                 operation_id=drain.operation_id,
@@ -2844,23 +3230,14 @@ class OrchestratorCore:
             )
             self._drain_pop(drain)
             return
-        try:
-            fresh_after = list(self._host.discover())
-        except HostError as exc:
-            self._discovery_error = exc.outcome
-            self._log_docker_unreadable(exc.outcome)
-            return
-        self._discovery_error = None
-        self._containers = fresh_after
-        for item in self._containers:
-            self._store.ensure_worker(item.worker_name, item.engine)
-            if item.docker_state == "running":
-                self._store.record_running(item.worker_name, self._now())
-        confirmed = any(
-            item.container_id == successor.container_id
-            and item.docker_state == "running"
-            for item in self._containers
-        )
+        self._note_container_state(successor.container_id, "running")
+        self._store.ensure_worker(successor.worker_name, successor.engine)
+        self._store.record_running(drain.successor, self._now())
+        self._invalidate_gate(drain.successor)
+        refreshed = self._container_for_id(successor.container_id)
+        if refreshed is not None:
+            self._sync_gate_for_worker(drain.successor, refreshed)
+        confirmed = True
         if not confirmed:
             self._log_rotation(
                 operation_id=drain.operation_id,
@@ -2882,29 +3259,23 @@ class OrchestratorCore:
         )
         # Resume only when RUN itself closed the successor's Intake: the
         # newest stop/resume carries the orch- prefix.
-        read_status = getattr(self._host, "read_status", None)
         should_resume = False
-        if read_status is not None:
-            try:
-                successor_status: WorkerStatus = read_status(
-                    successor.container_id
-                )
-                newest = self._newest_stop_resume(successor_status)
-                request_id = (
-                    getattr(newest, "request_id", None)
-                    if newest is not None
-                    else None
-                )
-                if request_id is None and isinstance(newest, dict):
-                    request_id = newest.get("request_id")
-                should_resume = (
-                    isinstance(request_id, str)
-                    and request_id.startswith(ORCH_REQUEST_PREFIX)
-                    and not self._is_hold(drain.successor)
-                    and self._attention_reason(drain.successor) is None
-                )
-            except Exception:
-                should_resume = False
+        successor_status = self._read_gate_status(successor)
+        if successor_status is not None:
+            newest = self._newest_stop_resume(successor_status)
+            request_id = (
+                getattr(newest, "request_id", None)
+                if newest is not None
+                else None
+            )
+            if request_id is None and isinstance(newest, dict):
+                request_id = newest.get("request_id")
+            should_resume = (
+                isinstance(request_id, str)
+                and request_id.startswith(ORCH_REQUEST_PREFIX)
+                and not self._is_hold(drain.successor)
+                and self._attention_reason(drain.successor) is None
+            )
         if should_resume:
             resumed = self._resume_and_log(
                 operation_id=drain.operation_id,
@@ -2962,6 +3333,9 @@ class OrchestratorCore:
                     successor, "needs-attention", {"reason": successor_attention}
                 )
                 continue
+            if self._gate_unknown(successor):
+                self._log_skip(successor, "gate-unknown", {})
+                continue
             need = uncovered.get(successor)
             if need is None or len(need) == 0:
                 continue
@@ -2977,6 +3351,8 @@ class OrchestratorCore:
                 if self._is_hold(victim_name):
                     continue
                 if self._attention_reason(victim_name) is not None:
+                    continue
+                if self._gate_unknown(victim_name):
                     continue
                 victim_matches = grouped.get(victim_name, [])
                 if len(victim_matches) != 1:
@@ -3014,6 +3390,9 @@ class OrchestratorCore:
             )
             if request_id is None:
                 continue
+            # Refresh the mutated Worker's gate so the table keeps showing
+            # closed Intake instead of dropping the RUN-closed marker.
+            self._sync_gate_for_worker(victim_name, victim_container)
             # The persisted command is cleared once answered; the Worker
             # itself now carries the Drain (`orch-` pending or RUN-owned
             # paused Intake). Re-read its start time from `created_at`.
@@ -3150,6 +3529,7 @@ class OrchestratorCore:
             )
             if request_id is None:
                 continue
+            self._sync_gate_for_worker(victim_name, victim_container)
             started_at = now
             try:
                 victim_status = self._read_gate_status(victim_container)
@@ -3928,6 +4308,12 @@ class OrchestratorCore:
                 "Hold",
                 f"Intake closed by someone other than RUN ({reason}); RUN never starts or resumes it.",
                 "Stays held until the Intake is resumed outside RUN.",
+            )
+        if self._gate_unknown(worker_name):
+            return (
+                "Gate unknown",
+                "Skipped (gate-unknown): Gate state is unknown; RUN needs a fresh status read to start it.",
+                "Stays stopped until its Gate state is known.",
             )
         if not self._store.is_run_enabled():
             return None

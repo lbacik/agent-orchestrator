@@ -252,3 +252,43 @@ class Host(Protocol):
         Offline Read cannot be served.
         """
         ...
+
+    def start_status_read(self, container_id: str) -> str:
+        """Start a background status read and return its read id.
+
+        The call never blocks waiting for the read to finish; the result
+        is collected later with ``poll_status_read``. Reads for different
+        Workers run independently, so a slow read never delays another.
+        A read still running past its budget stays unknown, never healthy.
+        """
+        ...
+
+    def poll_status_read(self, read_id: str) -> WorkerStatus | None:
+        """Return a started status read's result, or None while it runs.
+
+        Returns the WorkerStatus once the read has finished. Returns None
+        when the read has not finished yet; the caller must not block.
+        Raises HostError when the read failed or ran past its budget.
+        """
+        ...
+
+    def start_offline_read(self, container_id: str) -> str:
+        """Start a background Offline Read and return its read id.
+
+        The call never blocks waiting for the read to finish; the result
+        is collected later with ``poll_offline_read``. Reads for different
+        Workers run independently, so a slow read never delays another.
+        A read still running past its budget stays unknown, never healthy.
+        """
+        ...
+
+    def poll_offline_read(
+        self, read_id: str
+    ) -> tuple[AttemptSummary, ...] | None:
+        """Return a started Offline Read's result, or None while it runs.
+
+        Returns the attempts tuple once the read has finished. Returns None
+        when the read has not finished yet; the caller must not block.
+        Raises HostError when the read failed or ran past its budget.
+        """
+        ...
