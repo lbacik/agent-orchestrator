@@ -9,11 +9,16 @@ from agent_orchestrator.docker_host import DockerContractHost
 
 
 def test_create_real_core_uses_docker_host_and_state_dir(tmp_path: Path) -> None:
-    core = app_module.create_real_core(state_dir=tmp_path / "real", docker="docker")
+    # A missing binary keeps the first cycle off the machine's real Docker:
+    # with contract Workers running there, it reads each one and takes minutes.
+    missing_docker = str(tmp_path / "no-docker")
+
+    core = app_module.create_real_core(state_dir=tmp_path / "real", docker=missing_docker)
 
     assert isinstance(core._host, DockerContractHost)
+    assert core._host.docker == missing_docker
     assert (tmp_path / "real" / "state.db").exists()
-    assert core.discovery_error in (None, "docker-unreadable")
+    assert core.discovery_error == "docker-unreadable"
 
 
 def test_resolve_real_state_dir_defaults_to_data(
