@@ -25,6 +25,14 @@ class _ProbeRecord:
     container_id: str
 
 
+@dataclass
+class _QueueReadRecord:
+    """One started online read that has not been polled to completion yet."""
+
+    worker_name: str
+    container_id: str
+
+
 class FakeHost:
     """In-memory Host for tests and local runs. Records discovery calls."""
 
@@ -72,6 +80,10 @@ class FakeHost:
         self.probe_start_counts: dict[str, int] = {}
         self.max_concurrent_probes: int = 0
         self.hold_probes: bool = False
+        self._queue_read_seq: int = 0
+        self._active_queue_reads: dict[str, _QueueReadRecord] = {}
+        self.hold_queue_reads: bool = False
+        self._hung_queues: set[str] = set()
         # Drain rotation state per Worker name.
         self._intakes: dict[str, str] = {}
         self._instance_states: dict[str, str] = {}
@@ -240,6 +252,67 @@ class FakeHost:
                 break
         if target is None:
             raise QueueUnavailableError(f"Unknown container: {container_id}.")
+        if "queue" not in target.capabilities:
+            raise QueueUnsupportedError(
+                f"Worker {target.worker_name} has no queue capability."
+            )
+        if target.worker_name in self._unavailable:
+            raise QueueUnavailableError(
+                f"Queue read unavailable for Worker {target.worker_name}."
+            )
+        reading = self._queues.get(target.worker_name)
+        if reading is None:
+            return QueueReading(items=(), complete=True)
+        return reading
+
+    def set_queue_hung(self, worker_name: str, hung: bool = True) -> None:
+        """Make online reads for one Worker hang until polled later."""
+        if hung:
+            self._hung_queues.add(worker_name)
+        else:
+            self._hung_queues.discard(worker_name)
+
+    def start_queue_read(self, container_id: str) -> str:
+        """Start a non-blocking online Queue Count read."""
+        self.read_queue_calls += 1
+        self.read_queue_counts[container_id] = (
+            self.read_queue_counts.get(container_id, 0) + 1
+        )
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise QueueUnavailableError(f"Unknown container: {container_id}.")
+        if "queue" not in target.capabilities:
+            raise QueueUnsupportedError(
+                f"Worker {target.worker_name} has no queue capability."
+            )
+        self._queue_read_seq += 1
+        read_id = f"qread-{self._queue_read_seq}"
+        self._active_queue_reads[read_id] = _QueueReadRecord(
+            worker_name=target.worker_name, container_id=container_id
+        )
+        return read_id
+
+    def poll_queue_read(self, read_id: str) -> QueueReading | None:
+        """Return a started online read's result, or None while it hangs."""
+        record = self._active_queue_reads.get(read_id)
+        if record is None:
+            raise QueueUnavailableError(f"Unknown queue read: {read_id}.")
+        if self.hold_queue_reads or record.worker_name in self._hung_queues:
+            return None
+        del self._active_queue_reads[read_id]
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == record.container_id:
+                target = container
+                break
+        if target is None:
+            raise QueueUnavailableError(
+                f"Unknown container: {record.container_id}."
+            )
         if "queue" not in target.capabilities:
             raise QueueUnsupportedError(
                 f"Worker {target.worker_name} has no queue capability."
