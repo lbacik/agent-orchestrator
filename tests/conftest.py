@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Generator
+import shutil
+import subprocess
+import uuid
+from collections.abc import Callable, Generator, Sequence
 
 import pytest
 
+from agent_operator_contract import client as contract_client
+from agent_operator_contract import documents
+
 REQUIRE_DOCKER_ENV = "REQUIRE_DOCKER"
 """Set to ``1`` where Docker tests must run: a skipped one then fails."""
+
+STUB_PRODUCER_IMAGE_ENV = "STUB_PRODUCER_IMAGE"
+"""Environment variable overriding the stub-producer image under test."""
+
+DEFAULT_STUB_PRODUCER_IMAGE = "stub-producer:ci"
+"""Stub-producer image used when the environment does not override it."""
+
+STUB_REPOSITORY = "example-owner/example-repo"
+"""Repository advertised by stub-producer Workers in Docker tests."""
 
 
 @pytest.hookimpl(wrapper=True)
@@ -27,3 +42,234 @@ def pytest_runtest_makereport(
             f"Docker test skipped while {REQUIRE_DOCKER_ENV}=1: {report.longrepr}"
         )
     return report
+
+
+def require_stub_image() -> str:
+    """Return the stub-producer image, skipping without Docker or the image."""
+    if shutil.which("docker") is None:
+        pytest.skip("no docker executable available")
+    probe = subprocess.run(
+        ["docker", "info"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=10,
+    )
+    if probe.returncode != 0:
+        pytest.skip("no Docker daemon available")
+    image = os.environ.get(STUB_PRODUCER_IMAGE_ENV, DEFAULT_STUB_PRODUCER_IMAGE)
+    inspect_image = subprocess.run(
+        ["docker", "image", "inspect", image],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=10,
+    )
+    if inspect_image.returncode != 0:
+        pytest.skip(f"stub-producer image {image!r} not built")
+    return image
+
+
+@pytest.fixture
+def stub_image() -> str:
+    """The stub-producer image, skipping without a Docker daemon or image."""
+    return require_stub_image()
+
+
+def make_instance(
+    name: str,
+    container_id: str,
+    *,
+    backend: str = "coding-agent",
+    contract: str = "1",
+    exec_user: str = "agent",
+    state: str = "running",
+) -> contract_client.Instance:
+    """Build one discovered Worker for a mocked discovery."""
+    return contract_client.Instance(
+        name=name,
+        container_id=container_id,
+        backend=backend,
+        contract=contract,
+        exec_user=exec_user,
+        state=state,
+    )
+
+
+def mock_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    *instances: contract_client.Instance,
+) -> contract_client.Fleet:
+    """Patch contract discovery to return exactly the given Workers."""
+    counts: dict[str, int] = {}
+    for item in instances:
+        counts[item.name] = counts.get(item.name, 0) + 1
+    duplicates = frozenset(name for name, count in counts.items() if count > 1)
+    fleet = contract_client.Fleet(instances=tuple(instances), duplicates=duplicates)
+    monkeypatch.setattr(contract_client, "discover", lambda docker, timeout=10.0: fleet)
+    return fleet
+
+
+def exec_result_from_fixture(name: str) -> contract_client.ExecResult:
+    """Build an ExecResult from a contract agentctl fixture."""
+    doc = documents.load_fixture(name)
+    stdout_raw = doc["stdout"]
+    stderr_raw = doc.get("stderr", "")
+    stdout = stdout_raw.encode("utf-8") if isinstance(stdout_raw, str) else b""
+    stderr = stderr_raw.encode("utf-8") if isinstance(stderr_raw, str) else b""
+    exit_code = int(doc["exit_code"])
+    return contract_client.ExecResult(
+        exit_code=exit_code, stdout=stdout, stderr=stderr
+    )
+
+
+class StubWorker:
+    """A labelled stub-producer Worker with a state volume.
+
+    The Worker carries the discovery labels and the volume layout the
+    Offline Read expects, and is removed with :meth:`remove`.
+    """
+
+    def __init__(
+        self,
+        image: str,
+        *,
+        worker_name: str | None = None,
+        capabilities: Sequence[str] = (),
+        eligible: Sequence[int] = (),
+        backend: str = "coding-agent",
+        repository: str = STUB_REPOSITORY,
+        command: Sequence[str] = ("sleep", "infinity"),
+    ) -> None:
+        suffix = uuid.uuid4().hex[:10]
+        self.worker_name = (
+            worker_name if worker_name is not None else f"orch-test-{suffix}"
+        )
+        self.name = (
+            f"orch-test-{uuid.uuid4().hex[:10]}"
+            if worker_name is not None
+            else self.worker_name
+        )
+        self.container = self.name
+        self.volume = f"{self.name}-data"
+        subprocess.run(
+            ["docker", "volume", "create", self.volume],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+        run = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                self.name,
+                "--volume",
+                f"{self.volume}:/data",
+                "--env",
+                f"CONTRACT_REPOSITORY={repository}",
+                "--env",
+                f"CONTRACT_CAPABILITIES={','.join(capabilities)}",
+                "--label",
+                "io.github.lbacik.agent-operator.contract=1",
+                "--label",
+                f"io.github.lbacik.agent-operator.instance={self.worker_name}",
+                "--label",
+                f"io.github.lbacik.agent-operator.backend={backend}",
+                "--label",
+                "io.github.lbacik.agent-operator.exec-user=agent",
+                image,
+                *command,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert run.returncode == 0, run.stderr
+        self.container_id = run.stdout.strip()
+        # The Offline Read runs without the environment, so the repository
+        # and capabilities live on the volume like the harness writes them.
+        # Eligible issues are seeded closed, so no Claim takes an issue.
+        config = {"repository": repository, "capabilities": list(capabilities)}
+        script = (
+            "import json, os\n"
+            "def put(name, doc):\n"
+            "    path = '/data/' + name\n"
+            "    open(path + '.tmp', 'w').write(json.dumps(doc))\n"
+            "    os.replace(path + '.tmp', path)\n"
+            f"put('agent-operator-contract.config.json', {config!r})\n"
+        )
+        if eligible:
+            state = {
+                "intake": "closed",
+                "issues": {
+                    str(n): {"eligible": True, "title": f"#{n}"} for n in eligible
+                },
+            }
+            script += f"put('agent-operator-contract.json', {state!r})\n"
+        written = subprocess.run(
+            ["docker", "exec", "-i", "--user", "agent", self.name, "python3", "-"],
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert written.returncode == 0, written.stderr
+
+    def stop(self) -> None:
+        """Stop the Worker, skipping Docker's grace period."""
+        # The stub's `sleep` ignores SIGTERM; skip Docker's grace period.
+        subprocess.run(
+            ["docker", "stop", "--time", "0", self.name],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    def remove(self) -> None:
+        """Remove the Worker container and its volume, ignoring failures."""
+        subprocess.run(
+            ["docker", "rm", "--force", self.name],
+            capture_output=True,
+            timeout=30,
+        )
+        subprocess.run(
+            ["docker", "volume", "rm", self.volume],
+            capture_output=True,
+            timeout=30,
+        )
+
+
+StubWorkerFactory = Callable[..., StubWorker]
+"""Factory creating stub-producer Workers that are removed after the test."""
+
+
+@pytest.fixture
+def stub_worker() -> Generator[StubWorkerFactory, None, None]:
+    """Create stub-producer Workers that are removed after the test."""
+    workers: list[StubWorker] = []
+
+    def _make(
+        image: str,
+        *,
+        worker_name: str | None = None,
+        capabilities: Sequence[str] = (),
+        eligible: Sequence[int] = (),
+        backend: str = "coding-agent",
+        repository: str = STUB_REPOSITORY,
+        command: Sequence[str] = ("sleep", "infinity"),
+    ) -> StubWorker:
+        worker = StubWorker(
+            image,
+            worker_name=worker_name,
+            capabilities=capabilities,
+            eligible=eligible,
+            backend=backend,
+            repository=repository,
+            command=command,
+        )
+        workers.append(worker)
+        return worker
+
+    yield _make
+    for worker in workers:
+        worker.remove()
