@@ -278,7 +278,7 @@ def test_restart_retries_in_flight_command_with_same_id(
         "low",
         "c-low",
         "stop",
-        "orchestrator/rotation",
+        host.repository_for("low"),
         "op-inflight",
         current[0],
     )

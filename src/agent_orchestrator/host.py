@@ -88,6 +88,7 @@ class WorkerStatus:
     pending_stop: str | None = None
     recent_commands: tuple[StatusCommand, ...] = ()
     has_retained_attempt: bool = False
+    repository: str = ""
 
 
 class HostError(Exception):

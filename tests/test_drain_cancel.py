@@ -231,7 +231,7 @@ def test_resume_on_open_intake_counts_as_success_both_engines() -> None:
     core.set_selected("a", True)
     core.cycle()
     # Intake already open: resume should succeed without failure.
-    host.request_resume("c-a", "orch-test1", "orchestrator/rotation")
+    host.request_resume("c-a", "orch-test1", host.repository_for("a"))
     # FakeHost records completed for coding-agent; no exception means success.
     assert host.get_intake("a") == "open"
     # simple-coding-agent answers rejected on open Intake: core treats as success.
@@ -241,7 +241,7 @@ def test_resume_on_open_intake_counts_as_success_both_engines() -> None:
     core2.set_selected("b", True)
     core2.cycle()
     try:
-        host2.request_resume("c-b", "orch-test2", "orchestrator/rotation")
+        host2.request_resume("c-b", "orch-test2", host2.repository_for("b"))
     except Exception as exc:
         from agent_orchestrator.host import HostError
         assert isinstance(exc, HostError)
