@@ -4,3 +4,6 @@ __pycache__/
 .pytest_cache/
 dist/
 /state/
+# Release acceptance: local secrets and recorded runs.
+.env
+acceptance/runs/

@@ -1,0 +1,172 @@
+# Release acceptance host: three acceptance Workers and the Orchestrator
+# under test. See README.md (the runbook) for how to use it.
+#
+#   acceptance-a  coding-agent         -> lbacik/coding-agent-sandbox
+#   acceptance-b  coding-agent         -> lbacik/coding-agent-sandbox-b
+#   acceptance-s  simple-coding-agent  -> lbacik/simple-coding-agent-sandbox
+#
+# Separate repositories give A and B disjoint Demand. Each Worker has its
+# own state volume. The Workers are only created here (`docker compose
+# create`); the Orchestrator and the runbook start and stop them. No Worker
+# restarts on its own (`restart: "no"`), so nothing fights the Orchestrator.
+#
+# Secrets come from acceptance/.env (git-ignored, see .env.example), which
+# Compose reads for interpolation. Values are never written in this file.
+
+name: acceptance
+
+x-contract-labels: &contract-labels
+  io.github.lbacik.agent-operator.contract: "1"
+  io.github.lbacik.agent-operator.exec-user: "agent"
+
+# Everything the coding-agent Workers share, following coding-agent's own
+# `worker` service: read-only root filesystem, the operator socket
+# directory on a tmpfs owned by the image's `agent` user (uid/gid 1000),
+# `init: true` and a stop grace period above the Workflow Configuration's
+# 30 s shutdown grace.
+x-coding-agent: &coding-agent
+  entrypoint: ["agent"]
+  read_only: true
+  restart: "no"
+  init: true
+  stop_grace_period: 60s
+  tmpfs:
+    - /tmp
+    - /var/lib/coding-agent/operator:uid=1000,gid=1000,mode=0700
+  environment:
+    GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN in acceptance/.env}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  command:
+    - run
+    - --config
+    - /etc/coding-agent/workflow.yml
+    - --workflow
+    - implement
+    - --state-dir
+    - /var/lib/coding-agent
+    - --toolchain-matrix
+    - /opt/coding-agent/toolchain-matrix.json
+    - --policy
+    - /etc/coding-agent/skill-policy.json
+    - --bundle-dir
+    - /opt/coding-agent/skill-bundle
+    - --skill-home
+    - /home/agent
+
+# The Orchestrator under test, built from this repository.
+x-orchestrator: &orchestrator
+  image: acceptance-orchestrator:local
+  restart: "no"
+  group_add:
+    - "${DOCKER_GID:-0}"
+  volumes:
+    - /var/run/docker.sock:/var/run/docker.sock
+    - orchestrator-data:/data
+
+services:
+  # Build-only images (never run): coding-agent's base image and its
+  # reference deployment image at CODING_AGENT_REF. The Workers build FROM
+  # the deployment image through a `service:` build context.
+  coding-agent-base:
+    build:
+      context: https://github.com/lbacik/coding-agent.git#${CODING_AGENT_REF:-v0.5.8}
+    image: acceptance-coding-agent-base:${CODING_AGENT_REF:-v0.5.8}
+    scale: 0
+
+  coding-agent-deployment:
+    build:
+      context: https://github.com/lbacik/coding-agent.git#${CODING_AGENT_REF:-v0.5.8}
+      dockerfile: docker/deployment/Dockerfile
+      args:
+        BASE_IMAGE: coding-agent-base
+      additional_contexts:
+        coding-agent-base: service:coding-agent-base
+    image: acceptance-coding-agent-deployment:${CODING_AGENT_REF:-v0.5.8}
+    scale: 0
+
+  acceptance-a:
+    <<: *coding-agent
+    build:
+      context: ./coding-agent
+      args:
+        TARGET_REPOSITORY: lbacik/coding-agent-sandbox
+      additional_contexts:
+        deployment: service:coding-agent-deployment
+    image: acceptance-coding-agent-a:${CODING_AGENT_REF:-v0.5.8}
+    labels:
+      <<: *contract-labels
+      io.github.lbacik.agent-operator.instance: acceptance-a
+      io.github.lbacik.agent-operator.backend: coding-agent
+    volumes:
+      - state-a:/var/lib/coding-agent
+
+  acceptance-b:
+    <<: *coding-agent
+    build:
+      context: ./coding-agent
+      args:
+        TARGET_REPOSITORY: lbacik/coding-agent-sandbox-b
+      additional_contexts:
+        deployment: service:coding-agent-deployment
+    image: acceptance-coding-agent-b:${CODING_AGENT_REF:-v0.5.8}
+    labels:
+      <<: *contract-labels
+      io.github.lbacik.agent-operator.instance: acceptance-b
+      io.github.lbacik.agent-operator.backend: coding-agent
+    volumes:
+      - state-b:/var/lib/coding-agent
+
+  # simple-coding-agent's production image at SIMPLE_CODING_AGENT_REF. It
+  # has no `queue` capability yet, so the Orchestrator shows its Queue Count
+  # as unknown (scenario 6). Its upstream compose restarts it
+  # `unless-stopped`; here it must not restart on its own.
+  acceptance-s:
+    build:
+      context: https://github.com/lbacik/simple-coding-agent.git#${SIMPLE_CODING_AGENT_REF:-v0.9.5}
+      target: production
+    image: acceptance-simple-coding-agent:${SIMPLE_CODING_AGENT_REF:-v0.9.5}
+    restart: "no"
+    init: true
+    ulimits:
+      core: 0
+    labels:
+      <<: *contract-labels
+      io.github.lbacik.agent-operator.instance: acceptance-s
+      io.github.lbacik.agent-operator.backend: simple-coding-agent
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN in acceptance/.env}
+      TARGET_REPO: lbacik/simple-coding-agent-sandbox
+      META_API_KEY: ${META_API_KEY:-}
+      MODEL_BASE_URL: ${MODEL_BASE_URL:-}
+      MODEL_AUTH_MODE: ${MODEL_AUTH_MODE:-}
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+      MODEL_NAME: ${MODEL_NAME:-}
+      POLL_INTERVAL: ${SIMPLE_CODING_AGENT_POLL_INTERVAL:-60}
+    volumes:
+      - data-s:/data
+
+  # The Orchestrator under test on the loopback port. Its state volume
+  # survives `docker compose restart orchestrator` (scenario 2).
+  orchestrator:
+    <<: *orchestrator
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:${ORCHESTRATOR_PORT:-8000}:8000"
+    profiles: ["orchestrator"]
+
+  # A second Orchestrator on the same state volume (scenario 5): it must
+  # come up read-only, with RUN disabled.
+  orchestrator-second:
+    <<: *orchestrator
+    ports:
+      - "127.0.0.1:${SECOND_ORCHESTRATOR_PORT:-8001}:8000"
+    profiles: ["second-instance"]
+
+volumes:
+  state-a:
+  state-b:
+  data-s:
+  orchestrator-data:
