@@ -57,6 +57,9 @@ PROBE_REFRESH_SECONDS = 120.0
 # Budget for one background gate read (status or Offline Read); a hung
 # read stays unknown past its budget and is never read as healthy.
 GATE_BUDGET_SECONDS = 60.0
+# Budget for one background action-candidate read (status or command); a hung
+# read postpones only that action past its budget and is never guessed.
+ACTION_BUDGET_SECONDS = 60.0
 
 HOST_QUEUE_REASONS: tuple[str, ...] = ("instance_running", "timeout", "docker")
 
@@ -162,6 +165,30 @@ class _GateThreadInFlight:
     error: BaseException | None = None
 
 
+@dataclass
+class _ActionCommandInFlight:
+    """One action command read running in the background."""
+
+    read_id: str
+    container_id: str
+    request_id: str
+    worker_name: str
+    started_at: datetime
+
+
+@dataclass
+class _ActionCommandThreadInFlight:
+    """Fallback thread for a Host without background command reads."""
+
+    thread: threading.Thread
+    container_id: str
+    request_id: str
+    worker_name: str
+    started_at: datetime
+    result: Any = None
+    error: BaseException | None = None
+
+
 @dataclass(frozen=True)
 class WorkerRow:
     """One Inventory row: a Worker with its engine, Docker state and settings."""
@@ -235,6 +262,10 @@ class OrchestratorCore:
         self._offline_reads_in_flight: dict[str, _GateReadInFlight] = {}
         self._status_threads: dict[str, _GateThreadInFlight] = {}
         self._offline_threads: dict[str, _GateThreadInFlight] = {}
+        self._action_status_reads_in_flight: dict[str, _GateReadInFlight] = {}
+        self._action_status_threads: dict[str, _GateThreadInFlight] = {}
+        self._action_command_reads_in_flight: dict[str, _ActionCommandInFlight] = {}
+        self._action_command_threads: dict[str, _ActionCommandThreadInFlight] = {}
         self._drains: dict[str, _Drain] = {}
         self._run_closed: set[str] = set()
         self._holds: dict[str, bool] = {}
@@ -927,6 +958,15 @@ class OrchestratorCore:
                 continue
             candidates.append(worker_name)
         for worker_name in candidates:
+            matches = grouped.get(worker_name, [])
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            # Fresh action-candidate read: a hung read postpones only this
+            # Worker to a later cycle, never the whole cycle.
+            if self._fresh_action_status(container) is None:
+                self._log_skip(worker_name, "status-pending", {})
+                continue
             if self._is_hold(worker_name):
                 self._log_skip(
                     worker_name,
@@ -950,10 +990,6 @@ class OrchestratorCore:
                     worker_name, "waiting-for-slot", {"uncovered": count}
                 )
                 continue
-            matches = grouped.get(worker_name, [])
-            if len(matches) != 1:
-                continue
-            container = matches[0]
             if container.docker_state != "stopped":
                 continue
             uncovered_set = uncovered.get(worker_name)
@@ -1297,6 +1333,16 @@ class OrchestratorCore:
         self._offline_reads_in_flight.pop(worker_name, None)
         self._status_threads.pop(worker_name, None)
         self._offline_threads.pop(worker_name, None)
+        self._action_status_reads_in_flight.pop(worker_name, None)
+        self._action_status_threads.pop(worker_name, None)
+        for request_id in list(self._action_command_reads_in_flight):
+            flight = self._action_command_reads_in_flight[request_id]
+            if flight.worker_name == worker_name:
+                self._action_command_reads_in_flight.pop(request_id, None)
+        for request_id in list(self._action_command_threads):
+            holder = self._action_command_threads[request_id]
+            if holder.worker_name == worker_name:
+                self._action_command_threads.pop(request_id, None)
 
     def _sync_gate_for_worker(
         self, worker_name: str, container: DiscoveredContainer
@@ -1383,6 +1429,273 @@ class OrchestratorCore:
         except Exception:
             return
 
+    def _drop_stale_action_state(
+        self, grouped: dict[str, list[DiscoveredContainer]]
+    ) -> None:
+        """Forget action in-flights for gone or recreated Workers."""
+        alive: dict[str, str] = {}
+        for worker_name, matches in grouped.items():
+            if len(matches) == 1:
+                alive[worker_name] = matches[0].container_id
+        for worker_name in list(self._action_status_reads_in_flight):
+            status_flight = self._action_status_reads_in_flight[worker_name]
+            if alive.get(worker_name) != status_flight.container_id:
+                self._action_status_reads_in_flight.pop(worker_name, None)
+        for worker_name in list(self._action_status_threads):
+            status_holder = self._action_status_threads[worker_name]
+            if alive.get(worker_name) != status_holder.container_id:
+                self._action_status_threads.pop(worker_name, None)
+        for request_id in list(self._action_command_reads_in_flight):
+            command_flight = self._action_command_reads_in_flight[request_id]
+            if alive.get(command_flight.worker_name) != command_flight.container_id:
+                self._action_command_reads_in_flight.pop(request_id, None)
+        for request_id in list(self._action_command_threads):
+            command_holder = self._action_command_threads[request_id]
+            if alive.get(command_holder.worker_name) != command_holder.container_id:
+                self._action_command_threads.pop(request_id, None)
+
+    def _start_action_status_read(
+        self, worker_name: str, container: DiscoveredContainer
+    ) -> None:
+        """Start one background action status read, never blocking."""
+        now = self._now()
+        starter = getattr(self._host, "start_status_read", None)
+        if callable(starter):
+            try:
+                read_id = starter(container.container_id)
+            except Exception:
+                return
+            self._action_status_reads_in_flight[worker_name] = (
+                _GateReadInFlight(
+                    read_id=read_id,
+                    container_id=container.container_id,
+                    started_at=now,
+                )
+            )
+            return
+        reader = getattr(self._host, "read_status", None)
+        if reader is None:
+            return
+        holder = _GateThreadInFlight(
+            thread=threading.Thread(daemon=True, target=lambda: None),
+            container_id=container.container_id,
+            started_at=now,
+        )
+
+        def _run() -> None:
+            try:
+                holder.result = reader(container.container_id)
+            except BaseException as exc:  # noqa: BLE001 - ferried to poll
+                holder.error = exc
+
+        holder.thread = threading.Thread(daemon=True, target=_run)
+        self._action_status_threads[worker_name] = holder
+        holder.thread.start()
+
+    def _poll_action_status_read(
+        self, worker_name: str, container: DiscoveredContainer
+    ) -> WorkerStatus | None:
+        """Collect one background action status read without blocking."""
+        now = self._now()
+        flight = self._action_status_reads_in_flight.get(worker_name)
+        if flight is not None:
+            if flight.container_id != container.container_id:
+                self._action_status_reads_in_flight.pop(worker_name, None)
+            else:
+                poller = getattr(self._host, "poll_status_read", None)
+                if not callable(poller):
+                    self._action_status_reads_in_flight.pop(worker_name, None)
+                else:
+                    try:
+                        result = poller(flight.read_id)
+                    except Exception:
+                        self._action_status_reads_in_flight.pop(worker_name, None)
+                        return None
+                    if result is None:
+                        elapsed = (now - flight.started_at).total_seconds()
+                        if elapsed >= ACTION_BUDGET_SECONDS:
+                            self._action_status_reads_in_flight.pop(
+                                worker_name, None
+                            )
+                        return None
+                    self._action_status_reads_in_flight.pop(worker_name, None)
+                    if isinstance(result, WorkerStatus):
+                        return result
+                    return None
+        holder = self._action_status_threads.get(worker_name)
+        if holder is not None:
+            if holder.container_id != container.container_id:
+                self._action_status_threads.pop(worker_name, None)
+                return None
+            if holder.thread.is_alive():
+                elapsed = (now - holder.started_at).total_seconds()
+                if elapsed >= ACTION_BUDGET_SECONDS:
+                    self._action_status_threads.pop(worker_name, None)
+                return None
+            error = holder.error
+            result_t = holder.result
+            self._action_status_threads.pop(worker_name, None)
+            if error is not None or result_t is None:
+                return None
+            if isinstance(result_t, WorkerStatus):
+                return result_t
+            return None
+        return None
+
+    def _fresh_action_status(
+        self, container: DiscoveredContainer
+    ) -> WorkerStatus | None:
+        """Return a fresh status for one action candidate, or None pending.
+
+        Starts a background read when none is in flight, polls without
+        blocking, and never falls back to a stale cached gate: a hung read
+        postpones only this action to a later cycle.
+        """
+        worker_name = container.worker_name
+        pending = self._poll_action_status_read(worker_name, container)
+        if pending is not None:
+            return pending
+        # No completed in-flight: start a new read when none is running.
+        if (
+            worker_name not in self._action_status_reads_in_flight
+            and worker_name not in self._action_status_threads
+        ):
+            self._start_action_status_read(worker_name, container)
+            return self._poll_action_status_read(worker_name, container)
+        return None
+
+    def _start_action_command_read(
+        self, worker_name: str, container_id: str, request_id: str
+    ) -> None:
+        """Start one background action command read, never blocking."""
+        now = self._now()
+        starter = getattr(self._host, "start_command_read", None)
+        if callable(starter):
+            try:
+                read_id = starter(container_id, request_id)
+            except Exception:
+                return
+            self._action_command_reads_in_flight[request_id] = (
+                _ActionCommandInFlight(
+                    read_id=read_id,
+                    container_id=container_id,
+                    request_id=request_id,
+                    worker_name=worker_name,
+                    started_at=now,
+                )
+            )
+            return
+        reader = getattr(self._host, "read_command", None)
+        if reader is None:
+            return
+        holder = _ActionCommandThreadInFlight(
+            thread=threading.Thread(daemon=True, target=lambda: None),
+            container_id=container_id,
+            request_id=request_id,
+            worker_name=worker_name,
+            started_at=now,
+        )
+
+        def _run() -> None:
+            try:
+                holder.result = reader(container_id, request_id)
+            except BaseException as exc:  # noqa: BLE001 - ferried to poll
+                holder.error = exc
+
+        holder.thread = threading.Thread(daemon=True, target=_run)
+        self._action_command_threads[request_id] = holder
+        holder.thread.start()
+
+    def _poll_action_command_read(
+        self, request_id: str
+    ) -> tuple[str | None, Any | None]:
+        """Poll one background command read without blocking.
+
+        Returns ("ready", command) when finished, ("pending", None) while
+        it runs, and ("error", exc) when it failed.
+        """
+        now = self._now()
+        flight = self._action_command_reads_in_flight.get(request_id)
+        if flight is not None:
+            poller = getattr(self._host, "poll_command_read", None)
+            if not callable(poller):
+                self._action_command_reads_in_flight.pop(request_id, None)
+            else:
+                try:
+                    result = poller(flight.read_id)
+                except Exception as exc:
+                    self._action_command_reads_in_flight.pop(request_id, None)
+                    return ("error", exc)
+                if result is None:
+                    elapsed = (now - flight.started_at).total_seconds()
+                    if elapsed >= ACTION_BUDGET_SECONDS:
+                        self._action_command_reads_in_flight.pop(
+                            request_id, None
+                        )
+                        return (
+                            "error",
+                            HostError("unavailable", "command read timed out."),
+                        )
+                    return ("pending", None)
+                self._action_command_reads_in_flight.pop(request_id, None)
+                return ("ready", result)
+        holder = self._action_command_threads.get(request_id)
+        if holder is not None:
+            if holder.thread.is_alive():
+                elapsed = (now - holder.started_at).total_seconds()
+                if elapsed >= ACTION_BUDGET_SECONDS:
+                    self._action_command_threads.pop(request_id, None)
+                    return (
+                        "error",
+                        HostError("unavailable", "command read timed out."),
+                    )
+                return ("pending", None)
+            error = holder.error
+            result_t = holder.result
+            self._action_command_threads.pop(request_id, None)
+            if error is not None:
+                return ("error", error)
+            if result_t is None:
+                return ("error", HostError("unavailable", "command unreadable"))
+            return ("ready", result_t)
+        return ("error", HostError("unavailable", "no command read started"))
+
+    def _fresh_action_command(
+        self, worker_name: str, container_id: str, request_id: str
+    ) -> Any | None:
+        """Return a fresh command for one action candidate, or None pending.
+
+        Returns the StatusCommand when the background read has answered,
+        None while it is still running (the action is postponed), and raises
+        the HostError when the read failed so the caller can decide whether
+        to retry the mutation now.
+        """
+        status, payload = self._poll_action_command_read(request_id)
+        if status == "ready":
+            return payload
+        if status == "pending":
+            return None
+        # No in-flight yet (or the last one errored): start a new read.
+        if request_id not in self._action_command_reads_in_flight:
+            if request_id not in self._action_command_threads:
+                container = self._container_for_id(container_id)
+                if container is None:
+                    raise HostError("unavailable", "container is gone.")
+                self._start_action_command_read(
+                    worker_name, container_id, request_id
+                )
+                status2, payload2 = self._poll_action_command_read(request_id)
+                if status2 == "ready":
+                    return payload2
+                if status2 == "pending":
+                    return None
+                raise payload2 if isinstance(payload2, BaseException) else HostError(
+                    "unavailable", "command read failed."
+                )
+        if isinstance(payload, BaseException):
+            raise payload
+        raise HostError("unavailable", "command read failed.")
+
     def _gate_unknown(self, worker_name: str) -> bool:
         """Return True when a Worker's gate has never been read."""
         container: DiscoveredContainer | None = None
@@ -1442,6 +1755,11 @@ class OrchestratorCore:
         self, *, operation_id: str, worker_name: str, container_id: str
     ) -> bool:
         """Send `resume` and log it; `rejected` on open Intake is success."""
+        resume_container = self._container_for_id(container_id)
+        if resume_container is not None:
+            if self._fresh_action_status(resume_container) is None:
+                self._log_skip(worker_name, "status-pending", {})
+                return False
         resume_id = self._new_orch_request_id()
         request_resume = getattr(self._host, "request_resume", None)
         if request_resume is None:
@@ -1579,6 +1897,9 @@ class OrchestratorCore:
         victim_container_id: str | None = None
         if len(victim_matches) == 1 and victim_matches[0].docker_state == "running":
             victim_container_id = victim_matches[0].container_id
+            if self._fresh_action_status(victim_matches[0]) is None:
+                self._log_skip(drain.victim, "status-pending", {})
+                return
             victim_running_owned = self._is_run_owned(victim_container_id)
         if victim_running_owned and victim_container_id is not None:
             resumed = self._resume_and_log(
@@ -1997,6 +2318,11 @@ class OrchestratorCore:
         Returns the request id when the Worker answered, or None when the
         command ended ambiguously and stays persisted for a same-id retry.
         """
+        victim_container = self._container_for_id(victim_container_id)
+        if victim_container is not None:
+            if self._fresh_action_status(victim_container) is None:
+                self._log_skip(victim_name, "status-pending", {})
+                return None
         pending = self._store.get_pending_for_worker(victim_name, "stop")
         if pending is not None:
             request_id = pending.request_id
@@ -2072,6 +2398,11 @@ class OrchestratorCore:
         now: datetime,
     ) -> str | None:
         """Persist a `resume` before sending; retry keeps the same request id."""
+        resume_container = self._container_for_id(container_id)
+        if resume_container is not None:
+            if self._fresh_action_status(resume_container) is None:
+                self._log_skip(worker_name, "status-pending", {})
+                return None
         pending = self._store.get_pending_for_worker(worker_name, "resume")
         if pending is not None:
             request_id = pending.request_id
@@ -2181,6 +2512,28 @@ class OrchestratorCore:
                 continue
             # Only retry when the Worker is a plausible drain victim;
             # otherwise leave the entry for the next ranking pass.
+            # Fresh reads never block: a hung status or command read
+            # postpones only this retry to a later cycle.
+            if self._fresh_action_status(container) is None:
+                self._log_skip(pending.worker_name, "status-pending", {})
+                continue
+            try:
+                fresh_command = self._fresh_action_command(
+                    pending.worker_name,
+                    container.container_id,
+                    pending.request_id,
+                )
+            except HostError as exc:
+                if exc.outcome == "rejected":
+                    # Command not yet committed: still retry the mutation.
+                    fresh_command = "not-found"
+                else:
+                    self._log_skip(pending.worker_name, "status-pending", {})
+                    continue
+            if fresh_command is None:
+                # Pending command read: postpone this retry only.
+                self._log_skip(pending.worker_name, "command-pending", {})
+                continue
             request_stop = getattr(self._host, "request_stop", None)
             if request_stop is None:
                 continue
@@ -2250,7 +2603,11 @@ class OrchestratorCore:
                 continue
             if self._attention_reason(worker_name) is not None:
                 continue
-            status = self._read_gate_status(container)
+            fresh = self._fresh_action_status(container)
+            if fresh is None:
+                self._log_skip(worker_name, "status-pending", {})
+                continue
+            status = fresh
             if status is None:
                 continue
             if status.instance_state != "paused":
@@ -2309,6 +2666,24 @@ class OrchestratorCore:
             container = matches[0]
             if container.docker_state != "running":
                 self._store.clear_pending_command(pending.request_id)
+                continue
+            if self._fresh_action_status(container) is None:
+                self._log_skip(pending.worker_name, "status-pending", {})
+                continue
+            try:
+                fresh_command = self._fresh_action_command(
+                    pending.worker_name,
+                    container.container_id,
+                    pending.request_id,
+                )
+            except HostError as exc:
+                if exc.outcome == "rejected":
+                    fresh_command = "not-found"
+                else:
+                    self._log_skip(pending.worker_name, "status-pending", {})
+                    continue
+            if fresh_command is None:
+                self._log_skip(pending.worker_name, "command-pending", {})
                 continue
             status = self._read_gate_status(container)
             if status is None:
@@ -2481,7 +2856,23 @@ class OrchestratorCore:
         victim_container = self._container_for_id(drain.victim_container_id)
         if victim_container is None:
             return "waiting"
-        status = self._read_gate_status(victim_container)
+        # Fresh action-candidate read: never docker-stop on a stale gate.
+        # A hung read postpones only this Drain to a later cycle.
+        fresh = self._fresh_action_status(victim_container)
+        if fresh is None:
+            self._log_skip(drain.victim, "status-pending", {})
+            return "waiting"
+        if drain.kind != "limit":
+            successor_matches = grouped.get(drain.successor, [])
+            if len(successor_matches) == 1:
+                successor_container = successor_matches[0]
+                fresh_successor = self._fresh_action_status(
+                    successor_container
+                )
+                if fresh_successor is None:
+                    self._log_skip(drain.successor, "status-pending", {})
+                    return "waiting"
+        status = fresh
         if status is None:
             return "waiting"
         newest = self._newest_stop_resume(status)
@@ -2831,6 +3222,7 @@ class OrchestratorCore:
         for container in self._containers:
             grouped.setdefault(container.worker_name, []).append(container)
         self._drop_stale_gate_state(grouped)
+        self._drop_stale_action_state(grouped)
         for worker_name, matches in grouped.items():
             if len(matches) != 1:
                 continue
@@ -2961,7 +3353,11 @@ class OrchestratorCore:
             settings = self._store.get_worker(worker_name)
             if settings is None or not settings.selected:
                 continue
-            status = self._read_gate_status(container)
+            fresh = self._fresh_action_status(container)
+            if fresh is None:
+                self._log_skip(worker_name, "status-pending", {})
+                continue
+            status = fresh
             if status is None:
                 continue
             if status.instance_state != "paused":
@@ -3258,9 +3654,15 @@ class OrchestratorCore:
             outcome="started",
         )
         # Resume only when RUN itself closed the successor's Intake: the
-        # newest stop/resume carries the orch- prefix.
+        # newest stop/resume carries the orch- prefix. A hung read postpones
+        # only the resume to a later cycle.
         should_resume = False
-        successor_status = self._read_gate_status(successor)
+        successor_fresh = self._fresh_action_status(successor)
+        if successor_fresh is None:
+            self._log_skip(successor.worker_name, "status-pending", {})
+            successor_status = None
+        else:
+            successor_status = successor_fresh
         if successor_status is not None:
             newest = self._newest_stop_resume(successor_status)
             request_id = (
@@ -3336,6 +3738,11 @@ class OrchestratorCore:
             if self._gate_unknown(successor):
                 self._log_skip(successor, "gate-unknown", {})
                 continue
+            successor_matches = grouped.get(successor, [])
+            if len(successor_matches) == 1:
+                if self._fresh_action_status(successor_matches[0]) is None:
+                    self._log_skip(successor, "status-pending", {})
+                    continue
             need = uncovered.get(successor)
             if need is None or len(need) == 0:
                 continue
@@ -3355,6 +3762,10 @@ class OrchestratorCore:
                 if self._gate_unknown(victim_name):
                     continue
                 victim_matches = grouped.get(victim_name, [])
+                if len(victim_matches) == 1:
+                    if self._fresh_action_status(victim_matches[0]) is None:
+                        self._log_skip(victim_name, "status-pending", {})
+                        continue
                 if len(victim_matches) != 1:
                     continue
                 victim_container = victim_matches[0]
@@ -3441,10 +3852,12 @@ class OrchestratorCore:
     def _is_idle_for_limit(self, container: DiscoveredContainer) -> bool:
         """Return True when a running Worker looks idle (no Attempt)."""
         try:
-            status = self._read_gate_status(container)
+            status = self._fresh_action_status(container)
         except Exception:
             return False
         if status is None:
+            # Hung read postpones the limit decision; never guess idle.
+            self._log_skip(container.worker_name, "status-pending", {})
             return False
         if status.has_attempt:
             return False
