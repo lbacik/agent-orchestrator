@@ -16,3 +16,25 @@ jobs:
       - run: uv sync --locked
       - run: uv run --locked pytest -q
       - run: uv run --locked mypy
+
+  docker:
+    # Docker-marked tests against stub producers of the pinned contract.
+    runs-on: ubuntu-latest
+    env:
+      REQUIRE_DOCKER: "1"
+      STUB_PRODUCER_IMAGE: stub-producer:ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.7"   # the uv the project's build-system pins
+      - run: uv sync --locked
+      - name: Build the stub producer of the pinned contract
+        run: |
+          ref=$(sed -n 's|.*agent-operator-contract@\(v[0-9][0-9.]*\)".*|\1|p' pyproject.toml)
+          test -n "$ref"
+          git clone --depth 1 --branch "$ref" \
+            https://github.com/lbacik/agent-operator-contract "$RUNNER_TEMP/contract"
+          docker build -f "$RUNNER_TEMP/contract/stub-producer/Dockerfile" \
+            -t "$STUB_PRODUCER_IMAGE" "$RUNNER_TEMP/contract"
+      - run: uv run --locked pytest -q -m docker

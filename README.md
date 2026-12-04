@@ -21,7 +21,7 @@ uv run agent-orchestrator --state-dir ./state   # serve the app on 127.0.0.1:800
 Open <http://127.0.0.1:8000/>. Use `--host` and `--port` to change the address.
 The entry point uses the real Docker contract Host: it reads Workers through
 the Docker socket with the `agent-operator-contract` client (pinned at
-`v1.2.0`). Without a Docker daemon the Inventory stays empty and discovery
+`v1.3.0`). Without a Docker daemon the Inventory stays empty and discovery
 reports `docker-unreadable`; the `create_app()` factory without arguments
 still serves demo Workers for UI work.
 
@@ -30,8 +30,14 @@ contract `instance` label. It leaves out containers without the discovery
 labels, with an unsupported contract major, created as one-off Compose runs
 (`com.docker.compose.oneoff=True`), and legacy `simple-coding-agent`
 containers carrying only the role label. Containers sharing a Worker name are
-reported as one `duplicate` row. Contract 1.2 has no `queue` capability, so
-every Queue Count is `unknown` (`unsupported`, never zero).
+reported as one `duplicate` row.
+
+Queue Counts come from the contract's `queue list`. A running Worker is read
+online; a stopped one is read by a Probe, a throwaway `docker run` of its
+image with its networks, environment and read-only volumes that never starts
+the engine. One Probe runs at a time and needs Docker Engine 25 or later.
+A Worker whose `identity` does not advertise the `queue` capability (such as
+a contract 1.2 producer) shows `unknown` (`unsupported`, never zero).
 
 For auto-reload while editing:
 
@@ -66,8 +72,8 @@ docker run --rm \
   agent-orchestrator
 ```
 
-Open <http://127.0.0.1:8000/>. The image shows the host's Workers; every
-Queue Count shows `unknown` because contract 1.2 has no `queue` capability.
+Open <http://127.0.0.1:8000/>. The image shows the host's Workers and their
+Queue Counts; Workers without the `queue` capability show `unknown`.
 
 What each flag does:
 

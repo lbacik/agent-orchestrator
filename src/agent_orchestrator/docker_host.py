@@ -1,13 +1,18 @@
-"""Docker contract Host: discovery on the agent-operator-contract client v1.2.0."""
+"""Docker contract Host on the agent-operator-contract client v1.3.0."""
 
 from __future__ import annotations
 
+import subprocess
+import tempfile
+import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, NoReturn
+from typing import IO, Any, NoReturn
 
 from agent_operator_contract import CONTRACT_MAJOR
 from agent_operator_contract import client as contract_client
+from agent_operator_contract import documents as contract_documents
 from agent_operator_contract import status as contract_status
 
 from agent_orchestrator.host import (
@@ -15,19 +20,37 @@ from agent_orchestrator.host import (
     DiscoveredContainer,
     DockerUnreadableError,
     HostError,
+    QueueItem,
     QueueReading,
+    QueueUnavailableError,
     QueueUnsupportedError,
     StatusCommand,
     WorkerStatus,
 )
 
 
-@dataclass(frozen=True)
-class QueueCount:
-    """A Queue Count reading; unknown on contract 1.2, never zero."""
+DOCKER_STOP_GRACE_SECONDS = 10.0
+"""Docker's default wait between SIGTERM and SIGKILL in ``docker stop``."""
 
-    count: int | None
-    reason: str
+
+QUEUE_CAPABILITY = "queue"
+"""The Operator Capability that advertises ``queue list`` (contract 1.3)."""
+
+
+@dataclass
+class _RunningProbe:
+    """One Probe's ``docker run`` process and where its output goes."""
+
+    process: subprocess.Popen[bytes]
+    stdout: IO[bytes]
+    stderr: IO[bytes]
+    container_name: str
+    deadline: float
+
+    def close(self) -> None:
+        """Release the output files."""
+        self.stdout.close()
+        self.stderr.close()
 
 
 def _parse_time(value: str) -> datetime:
@@ -101,6 +124,38 @@ def _error_for_client(exc: Exception) -> HostError:
     return HostError("unavailable", str(exc) or "docker unavailable")
 
 
+def _queue_reading(result: contract_client.ExecResult) -> QueueReading:
+    """Map a ``queue list`` reply, online or from a Probe, to a QueueReading.
+
+    The reading is complete only when the producer saw the whole tracker and
+    listed every item it counted: the domain counts items, so a list capped
+    below ``count`` is a lower bound like an incomplete tracker read.
+    """
+    try:
+        envelope = contract_client.interpret(result)
+    except Exception as exc:
+        raise QueueUnavailableError(f"queue list reply unreadable: {exc}") from exc
+    if envelope.get("ok") is not True:
+        error = envelope.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        details = error.get("details") if isinstance(error, dict) else None
+        reason = details.get("reason") if isinstance(details, dict) else None
+        detail = f"{code}: {reason}" if reason else str(code)
+        if code == "unsupported":
+            raise QueueUnsupportedError(f"queue list refused: {detail}")
+        raise QueueUnavailableError(f"queue list failed: {detail}")
+    doc = envelope.get("result")
+    problems = contract_documents.validate_queue_list(doc)
+    if problems or not isinstance(doc, dict):
+        raise QueueUnavailableError(f"queue list result is invalid: {problems}")
+    items = tuple(
+        QueueItem(repository=entry["repository"], number=entry["number"])
+        for entry in doc["items"]
+    )
+    complete = doc["complete"] is True and len(items) >= doc["count"]["value"]
+    return QueueReading(items=items, complete=complete)
+
+
 def _raise_for_envelope(envelope: dict[str, object], exit_code: int) -> NoReturn:
     """Raise the domain outcome for a producer ``ok:false`` envelope."""
     raise _error_for_envelope(envelope, exit_code)
@@ -117,9 +172,18 @@ class DockerContractHost:
     the core reports Workers sharing a name as ``duplicate``.
     """
 
-    def __init__(self, docker: str | None = None, timeout: float = 10.0) -> None:
+    def __init__(
+        self,
+        docker: str | None = None,
+        timeout: float = 10.0,
+        queue_timeout: float = contract_client.QUEUE_LIST_TIMEOUT,
+    ) -> None:
         self._docker = contract_client.docker_bin(docker)
         self._timeout = timeout
+        # `queue list` may read the tracker for up to 20 s (spec 3.3), so it
+        # and the Probe get their own budget instead of the read timeout.
+        self._queue_timeout = queue_timeout
+        self._probes: dict[str, _RunningProbe] = {}
 
     @property
     def docker(self) -> str:
@@ -149,28 +213,37 @@ class DockerContractHost:
         rows.sort(key=lambda row: (row.worker_name, row.container_id))
         return rows
 
-    def queue_count(self, worker_name: str) -> QueueCount:
-        """Return the Queue Count as unknown: ``queue list`` is unsupported.
-
-        Contract 1.2 has no ``queue`` capability, so every Queue Count
-        is unknown with reason ``unsupported`` (never zero).
-        """
-        _ = worker_name
-        return QueueCount(count=None, reason="unsupported")
-
     def read_queue(self, container_id: str) -> QueueReading:
-        """Read the Queue Count online; always unsupported on contract 1.2.
+        """Read a running Worker's Queue Count online with ``queue list``.
 
-        Contract 1.2 has no ``queue`` capability, so every read raises
-        QueueUnsupportedError (never zero).
+        ``identity`` is read first, and a Worker that does not advertise the
+        ``queue`` capability raises QueueUnsupportedError without being sent
+        ``queue list``. A stopped Worker is read through a Probe instead, so
+        here it raises QueueUnavailableError, as does any failed read.
         """
-        _ = container_id
-        raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
+        instance = self._queue_instance(container_id)
+        if instance.state != "running":
+            raise QueueUnavailableError(
+                f"Worker {container_id} is stopped; its queue is read by a Probe."
+            )
+        try:
+            identity = self._read_online(instance, ["identity"], "identity")
+        except HostError as exc:
+            raise QueueUnavailableError(f"identity unreadable: {exc}") from exc
+        self._require_queue_capability(identity)
+        try:
+            result = contract_client.invoke(
+                self._docker,
+                instance,
+                ["queue", "list"],
+                timeout=self._queue_timeout,
+            )
+        except Exception as exc:
+            raise QueueUnavailableError(f"queue list failed: {exc}") from exc
+        return _queue_reading(result)
 
     def start(self, container_id: str) -> None:
         """Start one stopped container with Docker `start`."""
-        import subprocess
-
         try:
             completed = subprocess.run(
                 [self._docker, "start", container_id],
@@ -196,13 +269,13 @@ class DockerContractHost:
 
     def stop(self, container_id: str) -> None:
         """Stop one running container with Docker `stop`."""
-        import subprocess
-
         try:
             completed = subprocess.run(
                 [self._docker, "stop", container_id],
                 capture_output=True,
-                timeout=self._timeout,
+                # Docker waits out its grace period before SIGKILL, so the
+                # call must outlast it to tell a slow stop from a dead daemon.
+                timeout=DOCKER_STOP_GRACE_SECONDS + self._timeout,
                 check=False,
             )
         except FileNotFoundError as exc:
@@ -269,17 +342,96 @@ class DockerContractHost:
             ) from exc
 
     def start_probe(self, container_id: str) -> str:
-        """Start a Probe; always unsupported on contract 1.2.
+        """Start a Probe of one stopped Worker and return its probe id.
 
-        Contract 1.2 has no ``queue`` capability, so no Probe can start.
+        ``identity`` is read offline first, and a Worker that does not
+        advertise ``queue`` raises QueueUnsupportedError without a Probe.
+        The Probe is built from a fresh ``docker inspect`` right before it
+        runs (spec 12.2) and runs in the background: ``poll_probe`` collects
+        it. Raises QueueUnavailableError while another Probe still runs,
+        for a running Worker and when the Probe cannot start.
         """
-        _ = container_id
-        raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
+        if any(probe.process.poll() is None for probe in self._probes.values()):
+            raise QueueUnavailableError("A Probe is already running on the host.")
+        instance = self._queue_instance(container_id)
+        if instance.state == "running":
+            raise QueueUnavailableError(
+                f"Worker {container_id} is running; its queue is read online."
+            )
+        try:
+            identity = self._read_offline(instance, ["identity"], "identity")
+        except HostError as exc:
+            raise QueueUnavailableError(f"identity unreadable: {exc}") from exc
+        self._require_queue_capability(identity)
+        try:
+            target = contract_client.inspect_probe_target(
+                self._docker, instance, timeout=self._timeout
+            )
+        except Exception as exc:
+            raise QueueUnavailableError(f"cannot build the Probe: {exc}") from exc
+        name = f"orch-probe-{uuid.uuid4().hex[:12]}"
+        run_argv = contract_client.probe_docker_argv(target, ["queue", "list"])
+        # A named Probe container can be removed if the Probe outlives its
+        # budget; killing the `docker run` client alone would leave it running.
+        argv = [self._docker, run_argv[0], "--name", name, *run_argv[1:]]
+        stdout = tempfile.TemporaryFile()
+        stderr = tempfile.TemporaryFile()
+        try:
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=stderr,
+                env=contract_client.probe_environment(target),
+            )
+        except OSError as exc:
+            stdout.close()
+            stderr.close()
+            raise QueueUnavailableError(f"cannot run the Probe: {exc}") from exc
+        self._probes[name] = _RunningProbe(
+            process=process,
+            stdout=stdout,
+            stderr=stderr,
+            container_name=name,
+            deadline=time.monotonic() + self._queue_timeout,
+        )
+        return name
 
     def poll_probe(self, probe_id: str) -> QueueReading | None:
-        """Poll a Probe; always unsupported on contract 1.2."""
-        _ = probe_id
-        raise QueueUnsupportedError("Contract 1.2 has no queue capability.")
+        """Return a finished Probe's QueueReading, or None while it runs.
+
+        Never waits for the Probe. A Probe past its budget is killed, its
+        container removed, and it raises QueueUnavailableError; so does an
+        unknown probe id or a failed Probe. A Probe answering ``unsupported``
+        raises QueueUnsupportedError.
+        """
+        probe = self._probes.get(probe_id)
+        if probe is None:
+            raise QueueUnavailableError(f"Unknown Probe: {probe_id}.")
+        exit_code = probe.process.poll()
+        if exit_code is None:
+            if time.monotonic() < probe.deadline:
+                return None
+            del self._probes[probe_id]
+            probe.process.kill()
+            probe.process.wait()
+            probe.close()
+            self._remove_probe_container(probe.container_name)
+            raise QueueUnavailableError(
+                f"Probe {probe_id} timed out after {self._queue_timeout}s."
+            )
+        del self._probes[probe_id]
+        try:
+            probe.stdout.seek(0)
+            probe.stderr.seek(0)
+            result = contract_client.ExecResult(
+                exit_code=exit_code,
+                stdout=probe.stdout.read(),
+                stderr=probe.stderr.read(),
+            )
+        finally:
+            probe.close()
+        return _queue_reading(result)
 
     def request_stop(
         self, container_id: str, request_id: str, expect_repo: str
@@ -348,6 +500,39 @@ class DockerContractHost:
     ) -> tuple[AttemptSummary, ...]:
         """Alias for the Offline Read of `attempts list`."""
         return self.read_attempts_offline(container_id)
+
+    def _queue_instance(self, container_id: str) -> contract_client.Instance:
+        """Resolve one Worker for a queue read; failures are unavailable."""
+        try:
+            return self._resolve_instance(container_id)
+        except HostError as exc:
+            raise QueueUnavailableError(str(exc)) from exc
+
+    def _require_queue_capability(self, identity: dict[str, Any]) -> None:
+        """Refuse a Worker whose ``identity`` does not advertise ``queue``."""
+        try:
+            contract_client.ensure_mutation_allowed(
+                identity, QUEUE_CAPABILITY, what="queue list"
+            )
+        except contract_client.ClientError as exc:
+            if exc.code == "client.unsupported_capability":
+                raise QueueUnsupportedError(str(exc)) from exc
+            raise QueueUnavailableError(str(exc)) from exc
+
+    def _remove_probe_container(self, name: str) -> None:
+        """Remove a Probe container that outlived its budget, best effort."""
+        try:
+            subprocess.run(
+                [self._docker, "rm", "--force", name],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            # The producer ends the Probe within its own 20 s budget, and
+            # `--rm` removes the container then; nothing is left to undo.
+            pass
 
     def _resolve_instance(
         self, container_id: str

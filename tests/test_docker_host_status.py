@@ -1,4 +1,4 @@
-"""Docker Host status reads, Offline Reads and mutations on contract 1.2."""
+"""Docker Host status reads, Offline Reads and mutations."""
 
 from __future__ import annotations
 
@@ -307,6 +307,7 @@ def test_ambiguous_stop_is_retried_with_same_id(
         inst: contract_client.Instance,
         argv: list[str],
         timeout: float = 10.0,
+        context: str | None = None,
     ) -> contract_client.ExecResult:
         if argv == ["identity"]:
             return identity
@@ -492,6 +493,36 @@ def test_docker_start_and_stop_by_container_id(
 
     assert seen[0][:3] == ["docker", "start", "cid-alpha"]
     assert seen[1][:3] == ["docker", "stop", "cid-alpha"]
+
+
+def test_docker_stop_outlasts_the_docker_grace_period(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`docker stop` may wait out its grace period before SIGKILL.
+
+    The call's own timeout must be longer than that grace period, or a
+    Worker that ignores SIGTERM always looks like an unreadable Docker.
+    """
+    import subprocess as _subprocess
+
+    seen: list[float | None] = []
+
+    def _fake_run(
+        argv: list[str],
+        capture_output: bool = True,
+        timeout: float | None = None,
+        check: bool = False,
+    ) -> _subprocess.CompletedProcess[bytes]:
+        seen.append(timeout)
+        return _subprocess.CompletedProcess(list(argv), 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    host = DockerContractHost(docker="docker", timeout=10.0)
+    host.stop("cid-alpha")
+
+    assert seen[0] is not None
+    # Docker's 10 s grace period, plus the Host's own 10 s for the daemon.
+    assert seen[0] >= 10.0 + 10.0
 
 
 def test_docker_start_failure_maps_to_domain_outcome(
