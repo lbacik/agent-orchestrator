@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -96,6 +97,17 @@ class _RunningProbe:
         """Release the output files."""
         self.stdout.close()
         self.stderr.close()
+
+
+@dataclass
+class _RunningQueueRead:
+    """One background online Queue Count read and where its outcome lands."""
+
+    thread: threading.Thread
+    deadline: float
+    container_id: str
+    result: QueueReading | None = None
+    error: BaseException | None = None
 
 
 def _parse_time(value: str) -> datetime:
@@ -257,6 +269,7 @@ class DockerContractHost:
         # and the Probe get their own budget instead of the read timeout.
         self._queue_timeout = queue_timeout
         self._probes: dict[str, _RunningProbe] = {}
+        self._queue_reads: dict[str, _RunningQueueRead] = {}
 
     @property
     def docker(self) -> str:
@@ -294,6 +307,71 @@ class DockerContractHost:
         ``queue list``. A stopped Worker is read through a Probe instead, so
         here it raises QueueUnavailableError, as does any failed read.
         """
+        return self._read_queue_sync(container_id)
+
+    def start_queue_read(self, container_id: str) -> str:
+        """Start a background online Queue Count read, never blocking.
+
+        The two synchronous Docker calls (``identity`` then ``queue list``)
+        run on a daemon thread so ``cycle()`` never stalls. Collect the
+        outcome with ``poll_queue_read``.
+        """
+        read_id = f"qread-{uuid.uuid4().hex[:12]}"
+        # discover plus identity plus `queue list`; the core budget is the
+        # fallback for a Host whose read never answers.
+        deadline = (
+            time.monotonic() + self._timeout * 2.0 + self._queue_timeout
+        )
+        # Placeholder thread replaced below once `_run` closes over `record`.
+        record = _RunningQueueRead(
+            thread=threading.Thread(daemon=True, target=lambda: None),
+            deadline=deadline,
+            container_id=container_id,
+        )
+
+        def _run() -> None:
+            try:
+                record.result = self._read_queue_sync(container_id)
+            except BaseException as exc:  # noqa: BLE001 - ferried to poll
+                record.error = exc
+
+        record.thread = threading.Thread(daemon=True, target=_run)
+        self._queue_reads[read_id] = record
+        record.thread.start()
+        return read_id
+
+    def poll_queue_read(self, read_id: str) -> QueueReading | None:
+        """Return a finished background read, or None while it runs.
+
+        Never waits. A read still running past its budget is abandoned and
+        raises QueueUnavailableError; a finished read re-raises its own
+        QueueUnsupportedError or QueueUnavailableError.
+        """
+        record = self._queue_reads.get(read_id)
+        if record is None:
+            raise QueueUnavailableError(f"Unknown queue read: {read_id}.")
+        if record.thread.is_alive():
+            if time.monotonic() < record.deadline:
+                return None
+            del self._queue_reads[read_id]
+            raise QueueUnavailableError(
+                f"Queue read {read_id} timed out after "
+                f"{self._timeout * 2.0 + self._queue_timeout}s."
+            )
+        del self._queue_reads[read_id]
+        if record.error is not None:
+            if isinstance(
+                record.error, (QueueUnsupportedError, QueueUnavailableError)
+            ):
+                raise record.error
+            raise QueueUnavailableError(
+                f"queue read failed: {record.error}"
+            ) from record.error
+        assert record.result is not None
+        return record.result
+
+    def _read_queue_sync(self, container_id: str) -> QueueReading:
+        """Run the blocking online Queue Count read on a worker thread."""
         instance = self._queue_instance(container_id)
         if instance.state != "running":
             raise QueueUnavailableError(

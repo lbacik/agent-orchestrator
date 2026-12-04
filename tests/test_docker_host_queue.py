@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -317,11 +318,44 @@ def _exec_fake_docker_through_interpreter(
     monkeypatch.setattr(subprocess, "Popen", _popen)
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _can_execute(directory: Path) -> bool:
+    """Return True when a fresh executable runs from ``directory``."""
+    probe = directory / f".exec-probe-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    try:
+        probe.write_text("#!/bin/sh\nexit 0\n")
+        probe.chmod(0o755)
+        subprocess.run(
+            [str(probe)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 class _FakeDocker:
     """A `docker` executable that records each call and answers a fixture."""
 
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.path = tmp_path / "docker"
+        bindir = tmp_path
+        self._exec_tmp: tempfile.TemporaryDirectory[str] | None = None
+        if not _can_execute(tmp_path):
+            # `/tmp` may be mounted `noexec` (as on some CI Workers): a
+            # script there can never run as `docker`. Fall back to an
+            # executable directory inside the checkout; it is removed with
+            # the `_FakeDocker` once the test releases it.
+            self._exec_tmp = tempfile.TemporaryDirectory(
+                prefix=".fake-docker-", dir=str(_REPO_ROOT)
+            )
+            bindir = Path(self._exec_tmp.name)
+        self.path = bindir / "docker"
         self.path.write_text(f"#!{sys.executable}\n{_FAKE_DOCKER}")
         self.path.chmod(0o755)
         _exec_fake_docker_through_interpreter(monkeypatch, self.path)
