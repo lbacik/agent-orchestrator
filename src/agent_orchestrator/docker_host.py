@@ -37,6 +37,50 @@ QUEUE_CAPABILITY = "queue"
 """The Operator Capability that advertises ``queue list`` (contract 1.3)."""
 
 
+def _producer_reason(details: object) -> str:
+    """Return the producer's ``details.reason`` kept as is, or ``unknown``."""
+    if isinstance(details, dict):
+        raw = details.get("reason")
+        if isinstance(raw, str) and raw:
+            return raw
+    return "unknown"
+
+
+def _reason_for_failure(exc: Exception) -> str:
+    """Map a Host-side queue failure to its distinct reason.
+
+    ``instance_running`` is the Probe race, ``timeout`` is a Probe (or read)
+    past its budget, ``docker`` is a Docker failure, and anything else is
+    ``unknown``.
+    """
+    if isinstance(exc, contract_client.InstanceRunningError):
+        return "instance_running"
+    if isinstance(exc, contract_client.DockerUnavailableError):
+        return "docker"
+    if isinstance(exc, DockerUnreadableError):
+        return "docker"
+    if isinstance(exc, contract_client.ExecFailedError):
+        if "timed out" in str(exc).lower():
+            return "timeout"
+        return "docker"
+    if isinstance(exc, HostError):
+        cause = exc.__cause__
+        if isinstance(cause, Exception):
+            nested = _reason_for_failure(cause)
+            if nested != "unknown":
+                return nested
+        text = f"{exc} {getattr(exc, 'outcome', '')}".lower()
+        if "timed out" in text or "timeout" in text:
+            return "timeout"
+        if "docker" in text:
+            return "docker"
+        return "unknown"
+    text = str(exc).lower()
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    return "unknown"
+
+
 @dataclass
 class _RunningProbe:
     """One Probe's ``docker run`` process and where its output goes."""
@@ -141,20 +185,32 @@ def _queue_reading(
     try:
         envelope = contract_client.interpret(result)
     except Exception as exc:
-        raise QueueUnavailableError(f"queue list reply unreadable: {exc}") from exc
+        raise QueueUnavailableError(
+            f"queue list reply unreadable: {exc}", reason="docker"
+        ) from exc
     if envelope.get("ok") is not True:
         error = envelope.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         details = error.get("details") if isinstance(error, dict) else None
-        reason = details.get("reason") if isinstance(details, dict) else None
-        detail = f"{code}: {reason}" if reason else str(code)
+        raw_reason = _producer_reason(details)
+        detail = f"{code}: {raw_reason}" if raw_reason else str(code)
         if code == "unsupported":
             raise QueueUnsupportedError(f"queue list refused: {detail}")
-        raise QueueUnavailableError(f"queue list failed: {detail}")
+        if code == "unavailable":
+            raise QueueUnavailableError(
+                f"queue list failed: {detail}", reason=raw_reason
+            )
+        if code == "rejected" and raw_reason == "instance_running":
+            raise QueueUnavailableError(
+                f"queue list failed: {detail}", reason="instance_running"
+            )
+        raise QueueUnavailableError(f"queue list failed: {detail}", reason=raw_reason)
     doc = envelope.get("result")
     problems = contract_documents.validate_queue_list(doc)
     if problems or not isinstance(doc, dict):
-        raise QueueUnavailableError(f"queue list result is invalid: {problems}")
+        raise QueueUnavailableError(
+            f"queue list result is invalid: {problems}", reason="unknown"
+        )
     foreign = [
         entry["repository"]
         for entry in doc["items"]
@@ -162,7 +218,8 @@ def _queue_reading(
     ]
     if foreign:
         raise QueueUnavailableError(
-            f"queue list names items outside {repository}: {sorted(set(foreign))}"
+            f"queue list names items outside {repository}: {sorted(set(foreign))}",
+            reason="unknown",
         )
     items = tuple(
         QueueItem(repository=repository, number=entry["number"])
@@ -240,12 +297,16 @@ class DockerContractHost:
         instance = self._queue_instance(container_id)
         if instance.state != "running":
             raise QueueUnavailableError(
-                f"Worker {container_id} is stopped; its queue is read by a Probe."
+                f"Worker {container_id} is stopped; its queue is read by a Probe.",
+                reason="unknown",
             )
         try:
             identity = self._read_online(instance, ["identity"], "identity")
         except HostError as exc:
-            raise QueueUnavailableError(f"identity unreadable: {exc}") from exc
+            raise QueueUnavailableError(
+                f"identity unreadable: {exc}",
+                reason=_reason_for_failure(exc),
+            ) from exc
         repository = self._require_queue_capability(identity)
         try:
             result = contract_client.invoke(
@@ -255,7 +316,12 @@ class DockerContractHost:
                 timeout=self._queue_timeout,
             )
         except Exception as exc:
-            raise QueueUnavailableError(f"queue list failed: {exc}") from exc
+            reason = _reason_for_failure(exc)
+            if reason == "unknown":
+                reason = "docker"
+            raise QueueUnavailableError(
+                f"queue list failed: {exc}", reason=reason
+            ) from exc
         return _queue_reading(result, repository)
 
     def start(self, container_id: str) -> None:
@@ -368,23 +434,32 @@ class DockerContractHost:
         for a running Worker and when the Probe cannot start.
         """
         if any(probe.process.poll() is None for probe in self._probes.values()):
-            raise QueueUnavailableError("A Probe is already running on the host.")
+            raise QueueUnavailableError(
+                "A Probe is already running on the host.", reason="unknown"
+            )
         instance = self._queue_instance(container_id)
         if instance.state == "running":
             raise QueueUnavailableError(
-                f"Worker {container_id} is running; its queue is read online."
+                f"Worker {container_id} is running; its queue is read online.",
+                reason="instance_running",
             )
         try:
             identity = self._read_offline(instance, ["identity"], "identity")
         except HostError as exc:
-            raise QueueUnavailableError(f"identity unreadable: {exc}") from exc
+            raise QueueUnavailableError(
+                f"identity unreadable: {exc}",
+                reason=_reason_for_failure(exc),
+            ) from exc
         repository = self._require_queue_capability(identity)
         try:
             target = contract_client.inspect_probe_target(
                 self._docker, instance, timeout=self._timeout
             )
         except Exception as exc:
-            raise QueueUnavailableError(f"cannot build the Probe: {exc}") from exc
+            raise QueueUnavailableError(
+                f"cannot build the Probe: {exc}",
+                reason=_reason_for_failure(exc),
+            ) from exc
         name = f"orch-probe-{uuid.uuid4().hex[:12]}"
         run_argv = contract_client.probe_docker_argv(target, ["queue", "list"])
         # A named Probe container can be removed if the Probe outlives its
@@ -403,7 +478,9 @@ class DockerContractHost:
         except OSError as exc:
             stdout.close()
             stderr.close()
-            raise QueueUnavailableError(f"cannot run the Probe: {exc}") from exc
+            raise QueueUnavailableError(
+                f"cannot run the Probe: {exc}", reason="docker"
+            ) from exc
         self._probes[name] = _RunningProbe(
             process=process,
             stdout=stdout,
@@ -424,7 +501,9 @@ class DockerContractHost:
         """
         probe = self._probes.get(probe_id)
         if probe is None:
-            raise QueueUnavailableError(f"Unknown Probe: {probe_id}.")
+            raise QueueUnavailableError(
+                f"Unknown Probe: {probe_id}.", reason="unknown"
+            )
         exit_code = probe.process.poll()
         if exit_code is None:
             if time.monotonic() < probe.deadline:
@@ -435,7 +514,8 @@ class DockerContractHost:
             probe.close()
             self._remove_probe_container(probe.container_name)
             raise QueueUnavailableError(
-                f"Probe {probe_id} timed out after {self._queue_timeout}s."
+                f"Probe {probe_id} timed out after {self._queue_timeout}s.",
+                reason="timeout",
             )
         del self._probes[probe_id]
         try:
@@ -523,7 +603,9 @@ class DockerContractHost:
         try:
             return self._resolve_instance(container_id)
         except HostError as exc:
-            raise QueueUnavailableError(str(exc)) from exc
+            raise QueueUnavailableError(
+                str(exc), reason=_reason_for_failure(exc)
+            ) from exc
 
     def _require_queue_capability(self, identity: dict[str, Any]) -> str:
         """Refuse a Worker whose ``identity`` does not advertise ``queue``.
@@ -539,10 +621,14 @@ class DockerContractHost:
         except contract_client.ClientError as exc:
             if exc.code == "client.unsupported_capability":
                 raise QueueUnsupportedError(str(exc)) from exc
-            raise QueueUnavailableError(str(exc)) from exc
+            raise QueueUnavailableError(
+                str(exc), reason=_reason_for_failure(exc)
+            ) from exc
         repository = identity.get("repository")
         if not isinstance(repository, str) or not repository:
-            raise QueueUnavailableError("identity names no Target Repository.")
+            raise QueueUnavailableError(
+                "identity names no Target Repository.", reason="unknown"
+            )
         return repository
 
     def _remove_probe_container(self, name: str) -> None:

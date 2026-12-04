@@ -195,7 +195,7 @@ def test_failed_probe_shows_unknown_with_reason() -> None:
 
     rows = {row.worker_name: row for row in core.worker_rows()}
     assert rows["alpha"].queue_count is None
-    assert rows["alpha"].queue_display == "unknown (unavailable)"
+    assert rows["alpha"].queue_display == "unknown (unknown)"
 
     probes = [e for e in core.operation_entries() if e.action == "probe"]
     assert len(probes) == 1
