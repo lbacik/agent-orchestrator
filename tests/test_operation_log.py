@@ -257,3 +257,64 @@ def test_machine_readable_export_for_time_window_returns_structured_fields() -> 
     assert isinstance(payload, list)
     assert len(payload) == 1
     assert payload[0]["action"] == "priority"
+
+def test_drain_text_renders_uncovered_from_structured_fields() -> None:
+    """Drain text renders each Worker's Uncovered Demand from the fields."""
+    from agent_orchestrator.operation_log import OperationEntry
+
+    when = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+    rotation = OperationEntry(
+        seq=1,
+        recorded_at=when,
+        operation_id="op-1",
+        source="run",
+        worker_name="acceptance-a",
+        action="drain",
+        reason={
+            "successor": "acceptance-b",
+            "request_id": "orch-abc",
+            "container_id": "c-a",
+            "kind": "rotation",
+            "uncovered": {"acceptance-b": 1, "acceptance-a": 0},
+        },
+        outcome="draining",
+    )
+    text = format_entry_text(rotation)
+    assert "acceptance-b: Uncovered Demand 1; acceptance-a: Uncovered Demand 0" in text
+
+    unknown_limit = OperationEntry(
+        seq=2,
+        recorded_at=when,
+        operation_id="op-2",
+        source="run",
+        worker_name="acceptance-s",
+        action="drain",
+        reason={
+            "successor": "",
+            "request_id": "orch-def",
+            "container_id": "c-s",
+            "kind": "limit",
+            "uncovered": {"acceptance-s": None},
+        },
+        outcome="draining",
+    )
+    assert "acceptance-s: Uncovered Demand unknown" in format_entry_text(
+        unknown_limit
+    )
+
+    legacy = OperationEntry(
+        seq=3,
+        recorded_at=when,
+        operation_id="op-3",
+        source="run",
+        worker_name="acceptance-a",
+        action="drain",
+        reason={
+            "successor": "acceptance-b",
+            "request_id": "orch-abc",
+            "container_id": "c-a",
+            "kind": "rotation",
+        },
+        outcome="draining",
+    )
+    assert "Uncovered Demand" not in format_entry_text(legacy)

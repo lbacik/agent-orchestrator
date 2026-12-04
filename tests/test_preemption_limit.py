@@ -260,3 +260,82 @@ def test_log_and_status_distinguish_drain_kinds() -> None:
     rows2 = {row.worker_name: row for row in core2.worker_rows()}
     limit_victim = core2.drain_views[0].victim
     assert "Running limit" in rows2[limit_victim].status_detail
+
+def test_preemption_drain_records_uncovered_demand() -> None:
+    """A preemption Drain logs the successor's and the victim's Uncovered Demand."""
+    host = FakeHost([running("low"), running("mid"), running("high")])
+    host.set_queue_items("low", [QueueItem("org/repo", 1)])
+    host.set_queue_items("mid", [QueueItem("org/repo", 2)])
+    host.set_queue_items("high", [QueueItem("org/repo", 3)])
+    core = make_core(host, utc())
+    select_all(core, ["low", "mid", "high"])
+    core.set_priority("low", 10)
+    core.set_priority("mid", 20)
+    core.set_priority("high", 90)
+    core.cycle()
+    core.set_running_limit(2)
+    core.set_run_enabled(True)
+    stop_external(host, "high")
+    core.cycle()
+    drains = [
+        entry
+        for entry in core.operation_entries()
+        if entry.action == "drain" and entry.outcome == "draining"
+    ]
+    assert len(drains) == 1
+    assert drains[0].reason.get("kind") == "preemption"
+    assert drains[0].reason.get("uncovered") == {"high": 1, "low": 1}
+    text = format_entry_text(drains[0])
+    assert "high: Uncovered Demand 1; low: Uncovered Demand 1" in text
+
+
+def test_limit_drain_records_victim_uncovered_demand() -> None:
+    """A limit Drain logs the victim's Uncovered Demand."""
+    host = FakeHost([running("a"), running("b")])
+    for name in ["a", "b"]:
+        host.set_queue_items(name, [QueueItem("org/repo", 1)])
+    core = make_core(host, utc())
+    select_all(core, ["a", "b"])
+    core.set_priority("a", 10)
+    core.set_priority("b", 20)
+    core.set_running_limit(2)
+    core.set_run_enabled(True)
+    core.cycle()
+    core.set_running_limit(1)
+    core.cycle()
+    drains = [
+        entry
+        for entry in core.operation_entries()
+        if entry.action == "drain" and entry.outcome == "draining"
+    ]
+    assert len(drains) == 1
+    assert drains[0].reason.get("kind") == "limit"
+    assert drains[0].reason.get("uncovered") == {"a": 0}
+    text = format_entry_text(drains[0])
+    assert "a: Uncovered Demand 0" in text
+
+
+def test_limit_drain_records_unknown_uncovered_demand() -> None:
+    """A limit Drain with an unknown Queue Count logs it as unknown."""
+    host = FakeHost([running("a"), running("b")])
+    host.set_queue_items("b", [QueueItem("org/repo", 1)])
+    host.set_queue_unavailable("a", True)
+    core = make_core(host, utc())
+    select_all(core, ["a", "b"])
+    core.set_priority("a", 10)
+    core.set_priority("b", 20)
+    core.set_running_limit(2)
+    core.set_run_enabled(True)
+    core.cycle()
+    core.set_running_limit(1)
+    core.cycle()
+    drains = [
+        entry
+        for entry in core.operation_entries()
+        if entry.action == "drain" and entry.outcome == "draining"
+    ]
+    assert len(drains) == 1
+    assert drains[0].reason.get("kind") == "limit"
+    assert drains[0].reason.get("uncovered") == {"a": None}
+    text = format_entry_text(drains[0])
+    assert "a: Uncovered Demand unknown" in text

@@ -18,6 +18,7 @@ from agent_orchestrator.host import (
     QueueItem,
 )
 from agent_orchestrator.fake_host import FakeHost
+from agent_orchestrator.operation_log import format_entry_text
 from agent_orchestrator.state_store import StateStore
 
 
@@ -343,4 +344,79 @@ def test_ambiguous_reply_retried_with_same_id(tmp_path: FsPath) -> None:
     ]
     assert len(matching2) == 1
     assert restarted.drains_in_progress == ("low",)
+    store2.close()
+
+def test_restarted_rotation_omits_uncovered_when_queues_unknown(
+    tmp_path: FsPath,
+) -> None:
+    """A recovered rotation omits Uncovered Demand while Queues are unknown."""
+    state_file = tmp_path / "state.db"
+    host = rotation_host()
+    core, store, _ = rotation_core(host, state_file, utc())
+    core.cycle()
+    assert core.drains_in_progress == ("low",)
+    original = [
+        entry
+        for entry in core.operation_entries()
+        if entry.action == "drain" and entry.outcome == "draining"
+    ]
+    assert len(original) == 1
+    assert original[0].reason.get("uncovered") == {"high": 2, "low": 0}
+    store.close()
+
+    restarted, store2, _ = restart(host, state_file, utc(13))
+    restarted.cycle()
+    assert restarted.drains_in_progress == ("low",)
+    recovered = [
+        entry
+        for entry in restarted.operation_entries()
+        if entry.action == "drain"
+        and entry.outcome == "draining"
+        and entry.reason.get("recovered") is True
+    ]
+    assert len(recovered) == 1
+    assert "uncovered" not in recovered[0].reason
+    assert "Uncovered Demand" not in format_entry_text(recovered[0])
+    assert_limit_safety(restarted, host)
+    store2.close()
+
+
+def test_restarted_limit_keeps_uncovered_when_queues_known(
+    tmp_path: FsPath,
+) -> None:
+    """A recovered limit Drain records the victim's Uncovered Demand."""
+    state_file = tmp_path / "state.db"
+    host = FakeHost([running("a"), running("b")])
+    for name in ["a", "b"]:
+        host.set_queue_items(name, [QueueItem("org/repo", 1)])
+    _, clock = make_clock(utc())
+    store = StateStore(state_file, clock=clock)
+    core = OrchestratorCore(host, store)
+    core.cycle()
+    for name in ["a", "b"]:
+        core.set_selected(name, True)
+    core.set_priority("a", 10)
+    core.set_priority("b", 20)
+    core.set_running_limit(2)
+    core.set_run_enabled(True)
+    core.cycle()
+    core.set_running_limit(1)
+    core.cycle()
+    assert core.drains_in_progress == ("a",)
+    store.close()
+
+    restarted, store2, _ = restart(host, state_file, utc(13))
+    restarted.cycle()
+    assert restarted.drains_in_progress == ("a",)
+    recovered = [
+        entry
+        for entry in restarted.operation_entries()
+        if entry.action == "drain"
+        and entry.outcome == "draining"
+        and entry.reason.get("recovered") is True
+    ]
+    assert len(recovered) == 1
+    assert recovered[0].reason.get("uncovered") == {"a": 0}
+    assert "a: Uncovered Demand 0" in format_entry_text(recovered[0])
+    assert_limit_safety(restarted, host)
     store2.close()
