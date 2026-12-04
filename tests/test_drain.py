@@ -192,7 +192,7 @@ def test_resume_only_when_run_closed_intake() -> None:
     core.set_running_limit(1)
     core.set_run_enabled(True)
     stop_external(host, "high")
-    host.request_stop("c-high", "orch-prior1", "orchestrator/rotation")
+    host.request_stop("c-high", "orch-prior1", host.repository_for("high"))
     core.cycle()
     core.cycle()
     assert "c-high" in host.start_calls
@@ -378,3 +378,99 @@ def test_safety_no_stop_before_paused_no_start_before_exited() -> None:
         by_container[container.worker_name] = container.docker_state
     assert by_container["low"] == "stopped"
     assert by_container["high"] == "running"
+def test_drain_stop_carries_worker_repository() -> None:
+    """RUN `stop` carries the victim Worker's own repository."""
+    host, core = rotation_pair()
+    core.cycle()
+    assert len(host.contract_stop_calls) == 1
+    container_id, _, expect_repo = host.contract_stop_calls[0]
+    assert container_id == "c-low"
+    assert expect_repo == host.repository_for("low")
+    assert expect_repo == host.read_status("c-low").repository
+
+
+def test_drain_resume_carries_worker_repository() -> None:
+    """RUN `resume` carries the target Worker's own repository."""
+    host = FakeHost([running("low"), running("high")])
+    host.set_queue_items("high", [QueueItem("org/repo", 9)])
+    host.set_queue_items("low", [QueueItem("org/repo", 9)])
+    core = make_core(host, utc())
+    select_all(core, ["low", "high"])
+    core.set_priority("high", 90)
+    core.set_priority("low", 10)
+    core.cycle()
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    stop_external(host, "high")
+    host.request_stop("c-high", "orch-prior1", host.repository_for("high"))
+    core.cycle()
+    core.cycle()
+    assert len(host.contract_resume_calls) == 1
+    resume_container, _, resume_repo = host.contract_resume_calls[0]
+    assert resume_container == "c-high"
+    assert resume_repo == host.repository_for("high")
+    assert resume_repo == host.read_status("c-high").repository
+
+
+def test_fake_host_rejects_mismatched_expect_repo() -> None:
+    """A wrong `--expect-repo` is `rejected` and stores nothing."""
+    from agent_orchestrator.host import HostError
+
+    host = FakeHost([running("low")])
+    good = host.repository_for("low")
+    assert good != ""
+    wrong = good + "-other"
+    try:
+        host.request_stop("c-low", "orch-wrong1", wrong)
+    except HostError as exc:
+        assert exc.outcome == "rejected"
+    else:
+        raise AssertionError("expected rejected for mismatched stop repo")
+    assert host.get_intake("low") == "open"
+    assert host.contract_stop_calls[0][2] == wrong
+    assert host.recent_commands("low") == ()
+    host.request_stop("c-low", "orch-good1", good)
+    assert host.get_intake("low") == "closed"
+
+    host2 = FakeHost([running("solo")])
+    host2.request_stop("c-solo", "orch-s1", host2.repository_for("solo"))
+    assert host2.get_intake("solo") == "closed"
+    try:
+        host2.request_resume("c-solo", "orch-wrong2", host2.repository_for("solo") + "-other")
+    except HostError as exc:
+        assert exc.outcome == "rejected"
+    else:
+        raise AssertionError("expected rejected for mismatched resume repo")
+    assert host2.get_intake("solo") == "closed"
+    host2.request_resume("c-solo", "orch-good2", host2.repository_for("solo"))
+    assert host2.get_intake("solo") == "open"
+
+
+def test_retried_stop_keeps_first_expect_repo() -> None:
+    """A same-id retry keeps the `expect_repo` it was first sent with."""
+    host = FakeHost(
+        [running("low"), running("high")],
+        repositories={"low": "example-owner/first", "high": "example-owner/high"},
+    )
+    host.set_queue_items("high", [QueueItem("org/repo", 1), QueueItem("org/repo", 2)])
+    host.set_queue_items("low", [QueueItem("org/repo", 1)])
+    host.start_attempt("low", "att-1")
+    host.ambiguous_stop.add("c-low")
+    core = make_core(host, utc())
+    select_all(core, ["low", "high"])
+    core.set_priority("high", 90)
+    core.set_priority("low", 10)
+    core.cycle()
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    stop_external(host, "high")
+    core.cycle()
+    assert len(host.contract_stop_calls) == 1
+    first_repo = host.contract_stop_calls[0][2]
+    assert first_repo == "example-owner/first"
+    host.set_repository("low", "example-owner/second")
+    host.ambiguous_stop.clear()
+    core.cycle()
+    assert len(host.contract_stop_calls) == 2
+    assert host.contract_stop_calls[1][1] == host.contract_stop_calls[0][1]
+    assert host.contract_stop_calls[1][2] == first_repo
