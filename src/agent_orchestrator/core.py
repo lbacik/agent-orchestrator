@@ -47,6 +47,9 @@ class InvalidSettingError(ValueError):
 
 QUEUE_REFRESH_SECONDS = 60.0
 QUEUE_STALE_SECONDS = 600.0
+# Budget for one background online read (identity plus `queue list`),
+# aligned with the refresh throttle so a hung read times out by next due.
+ONLINE_QUEUE_BUDGET_SECONDS = 60.0
 PROBE_REFRESH_SECONDS = 120.0
 BACKOFF_BASE_MINUTES = 5.0
 BACKOFF_MAX_MINUTES = 60.0
@@ -100,6 +103,15 @@ class _ProbeInFlight:
     probe_id: str
     worker_name: str
     container_id: str
+
+
+@dataclass
+class _QueueReadInFlight:
+    """One online Queue Count read running in the background."""
+
+    read_id: str
+    container_id: str
+    started_at: datetime
 
 
 @dataclass(frozen=True)
@@ -166,6 +178,7 @@ class OrchestratorCore:
         self._probe_in_flight: _ProbeInFlight | None = None
         self._probe_last_start: dict[str, datetime] = {}
         self._probe_cursor: str | None = None
+        self._queue_reads_in_flight: dict[str, _QueueReadInFlight] = {}
         self._drains: dict[str, _Drain] = {}
         self._run_closed: set[str] = set()
         self._holds: dict[str, bool] = {}
@@ -3106,10 +3119,34 @@ class OrchestratorCore:
             self._log_observed(operation_id, worker_name, action, reason)
 
     def _refresh_queues(self, now: datetime) -> None:
-        """Read Queue Counts online for selected running Workers, throttled."""
+        """Poll online reads for selected running Workers, never blocking.
+
+        Each due Worker gets its own background read through
+        ``start_queue_read``/``poll_queue_read`` and RUN keeps acting on
+        the last known Queue Count while it runs. A read still running
+        past ``ONLINE_QUEUE_BUDGET_SECONDS`` ends as unavailable, never as
+        a zero count. Cache timestamps only move when a read finishes, so
+        Queue Counts age and go stale exactly as with blocking reads.
+        """
         grouped: dict[str, list[DiscoveredContainer]] = {}
         for container in self._containers:
             grouped.setdefault(container.worker_name, []).append(container)
+        eligible: set[str] = set()
+        for worker_name, matches in grouped.items():
+            settings = self._store.get_worker(worker_name)
+            if settings is None or not settings.selected:
+                continue
+            if len(matches) != 1:
+                continue
+            container = matches[0]
+            if container.docker_state != "running":
+                continue
+            if "queue" not in container.capabilities:
+                continue
+            eligible.add(worker_name)
+        for worker_name in list(self._queue_reads_in_flight):
+            if worker_name not in eligible:
+                del self._queue_reads_in_flight[worker_name]
         for worker_name, matches in grouped.items():
             settings = self._store.get_worker(worker_name)
             if settings is None or not settings.selected:
@@ -3128,13 +3165,22 @@ class OrchestratorCore:
                     reason="unsupported",
                 )
                 continue
+            in_flight = self._queue_reads_in_flight.get(worker_name)
+            if in_flight is not None and (
+                in_flight.container_id != container.container_id
+            ):
+                del self._queue_reads_in_flight[worker_name]
+                in_flight = None
+            if in_flight is not None:
+                self._poll_online_read(worker_name, now)
+                continue
             entry = self._queue_cache.get(worker_name)
             if entry is not None and entry.checked_at is not None:
                 elapsed = (now - entry.checked_at).total_seconds()
                 if elapsed < QUEUE_REFRESH_SECONDS:
                     continue
             try:
-                reading = self._host.read_queue(container.container_id)
+                read_id = self._host.start_queue_read(container.container_id)
             except QueueUnsupportedError:
                 self._queue_cache[worker_name] = _QueueEntry(
                     items=None,
@@ -3143,6 +3189,7 @@ class OrchestratorCore:
                     checked_at=now,
                     reason="unsupported",
                 )
+                continue
             except QueueUnavailableError:
                 self._queue_cache[worker_name] = _QueueEntry(
                     items=None,
@@ -3151,6 +3198,7 @@ class OrchestratorCore:
                     checked_at=now,
                     reason="unavailable",
                 )
+                continue
             except Exception:
                 self._queue_cache[worker_name] = _QueueEntry(
                     items=None,
@@ -3159,14 +3207,71 @@ class OrchestratorCore:
                     checked_at=now,
                     reason="unavailable",
                 )
-            else:
+                continue
+            self._queue_reads_in_flight[worker_name] = _QueueReadInFlight(
+                read_id=read_id,
+                container_id=container.container_id,
+                started_at=now,
+            )
+            self._poll_online_read(worker_name, now)
+
+    def _poll_online_read(self, worker_name: str, now: datetime) -> None:
+        """Collect one background online read without ever blocking."""
+        in_flight = self._queue_reads_in_flight.get(worker_name)
+        if in_flight is None:
+            return
+        try:
+            reading = self._host.poll_queue_read(in_flight.read_id)
+        except QueueUnsupportedError:
+            self._queue_cache[worker_name] = _QueueEntry(
+                items=None,
+                complete=True,
+                read_at=None,
+                checked_at=now,
+                reason="unsupported",
+            )
+            del self._queue_reads_in_flight[worker_name]
+            return
+        except QueueUnavailableError:
+            self._queue_cache[worker_name] = _QueueEntry(
+                items=None,
+                complete=True,
+                read_at=None,
+                checked_at=now,
+                reason="unavailable",
+            )
+            del self._queue_reads_in_flight[worker_name]
+            return
+        except Exception:
+            self._queue_cache[worker_name] = _QueueEntry(
+                items=None,
+                complete=True,
+                read_at=None,
+                checked_at=now,
+                reason="unavailable",
+            )
+            del self._queue_reads_in_flight[worker_name]
+            return
+        if reading is None:
+            elapsed = (now - in_flight.started_at).total_seconds()
+            if elapsed >= ONLINE_QUEUE_BUDGET_SECONDS:
                 self._queue_cache[worker_name] = _QueueEntry(
-                    items=tuple(reading.items),
-                    complete=bool(reading.complete),
-                    read_at=now,
+                    items=None,
+                    complete=True,
+                    read_at=None,
                     checked_at=now,
-                    reason=None,
+                    reason="unavailable",
                 )
+                del self._queue_reads_in_flight[worker_name]
+            return
+        self._queue_cache[worker_name] = _QueueEntry(
+            items=tuple(reading.items),
+            complete=bool(reading.complete),
+            read_at=now,
+            checked_at=now,
+            reason=None,
+        )
+        del self._queue_reads_in_flight[worker_name]
 
     def _log_probe(
         self,

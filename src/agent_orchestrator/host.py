@@ -123,6 +123,31 @@ class Host(Protocol):
         """
         ...
 
+    def start_queue_read(self, container_id: str) -> str:
+        """Start an online Queue Count read and return its read id.
+
+        The call never blocks waiting for the read to finish; the result
+        is collected later with ``poll_queue_read``. Reads for different
+        Workers run independently, so a slow read never delays another.
+        A read still running past its budget fails with
+        QueueUnavailableError when polled, never with a zero Queue Count.
+
+        Raises QueueUnavailableError when no read can start right now and
+        QueueUnsupportedError when the container has no `queue` capability.
+        """
+        ...
+
+    def poll_queue_read(self, read_id: str) -> QueueReading | None:
+        """Return a started online read's result, or None while it runs.
+
+        Returns the QueueReading once the read has finished. Returns None
+        when the read has not finished yet; the caller must not block.
+        Raises QueueUnavailableError when the read failed or ran past its
+        budget and QueueUnsupportedError when the Worker has no `queue`
+        capability.
+        """
+        ...
+
     def start(self, container_id: str) -> None:
         """Start one stopped container.
 
