@@ -156,9 +156,16 @@ def format_entry_text(entry: OperationEntry) -> str:
                 f"{when} run probed Worker {worker}"
                 f" (container {container}): counted \u2265{count} items (counted)"
             )
+        if entry.outcome == "unsupported":
+            return (
+                f"{when} run probed Worker {worker}"
+                f" (container {container}): probe {entry.outcome} ({entry.outcome})"
+            )
+        queue_reason = str(reason.get("reason", entry.outcome))
         return (
             f"{when} run probed Worker {worker}"
-            f" (container {container}): probe {entry.outcome} ({entry.outcome})"
+            f" (container {container}): probe {entry.outcome} "
+            f"(reason: {queue_reason}) ({entry.outcome})"
         )
     if entry.source == "run":
         if entry.action == "start":

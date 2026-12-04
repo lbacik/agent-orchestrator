@@ -94,7 +94,7 @@ def test_hung_online_read_ends_unavailable_never_zero() -> None:
     core.cycle()
     rows = {row.worker_name: row for row in core.worker_rows()}
     assert rows["slow"].queue_count is None
-    assert rows["slow"].queue_display == "unknown (unavailable)"
+    assert rows["slow"].queue_display == "unknown (timeout)"
     assert rows["slow"].queue_count != 0
 
 

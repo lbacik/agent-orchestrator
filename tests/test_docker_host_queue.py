@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -266,6 +267,31 @@ sys.exit(reply["exit_code"])
 """
 
 
+def _exec_fake_docker_through_interpreter(
+    monkeypatch: pytest.MonkeyPatch, path: Path
+) -> None:
+    """Launch the fake `docker` script through the interpreter.
+
+    `tmp_path` may live on a `noexec` filesystem (this Worker's `/tmp`
+    does), where executing the script fails with permission denied even
+    with the execute bit set. Re-executing it through `sys.executable`
+    only needs read permission, and the script observes the same
+    `sys.argv[1:]` as a direct exec, so the recorded calls are unchanged.
+    """
+    real_popen = subprocess.Popen
+
+    def _popen(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            isinstance(argv, (list, tuple))
+            and len(argv) > 0
+            and str(argv[0]) == str(path)
+        ):
+            argv = [sys.executable, str(path), *list(argv[1:])]
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _popen)
+
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -306,6 +332,7 @@ class _FakeDocker:
         self.path = bindir / "docker"
         self.path.write_text(f"#!{sys.executable}\n{_FAKE_DOCKER}")
         self.path.chmod(0o755)
+        _exec_fake_docker_through_interpreter(monkeypatch, self.path)
         self.log = tmp_path / "calls.jsonl"
         self.reply = tmp_path / "reply.json"
         self.release = tmp_path / "release"
