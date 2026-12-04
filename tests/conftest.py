@@ -126,7 +126,14 @@ class StubWorker:
 
     The Worker carries the discovery labels and the volume layout the
     Offline Read expects, and is removed with :meth:`remove`.
+
+    Setup never leaks: when any step after ``docker volume create`` fails
+    or is interrupted, the container and volume are removed before the
+    error propagates.
     """
+
+    container_id: str
+    """Container id reported by ``docker run`` once the Worker exists."""
 
     def __init__(
         self,
@@ -156,64 +163,71 @@ class StubWorker:
             capture_output=True,
             timeout=10,
         )
-        run = subprocess.run(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--name",
-                self.name,
-                "--volume",
-                f"{self.volume}:/data",
-                "--env",
-                f"CONTRACT_REPOSITORY={repository}",
-                "--env",
-                f"CONTRACT_CAPABILITIES={','.join(capabilities)}",
-                "--label",
-                "io.github.lbacik.agent-operator.contract=1",
-                "--label",
-                f"io.github.lbacik.agent-operator.instance={self.worker_name}",
-                "--label",
-                f"io.github.lbacik.agent-operator.backend={backend}",
-                "--label",
-                "io.github.lbacik.agent-operator.exec-user=agent",
-                image,
-                *command,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert run.returncode == 0, run.stderr
-        self.container_id = run.stdout.strip()
-        # The Offline Read runs without the environment, so the repository
-        # and capabilities live on the volume like the harness writes them.
-        # Eligible issues are seeded closed, so no Claim takes an issue.
-        config = {"repository": repository, "capabilities": list(capabilities)}
-        script = (
-            "import json, os\n"
-            "def put(name, doc):\n"
-            "    path = '/data/' + name\n"
-            "    open(path + '.tmp', 'w').write(json.dumps(doc))\n"
-            "    os.replace(path + '.tmp', path)\n"
-            f"put('agent-operator-contract.config.json', {config!r})\n"
-        )
-        if eligible:
-            state = {
-                "intake": "closed",
-                "issues": {
-                    str(n): {"eligible": True, "title": f"#{n}"} for n in eligible
-                },
-            }
-            script += f"put('agent-operator-contract.json', {state!r})\n"
-        written = subprocess.run(
-            ["docker", "exec", "-i", "--user", "agent", self.name, "python3", "-"],
-            input=script,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert written.returncode == 0, written.stderr
+        try:
+            run = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    self.name,
+                    "--volume",
+                    f"{self.volume}:/data",
+                    "--env",
+                    f"CONTRACT_REPOSITORY={repository}",
+                    "--env",
+                    f"CONTRACT_CAPABILITIES={','.join(capabilities)}",
+                    "--label",
+                    "io.github.lbacik.agent-operator.contract=1",
+                    "--label",
+                    f"io.github.lbacik.agent-operator.instance={self.worker_name}",
+                    "--label",
+                    f"io.github.lbacik.agent-operator.backend={backend}",
+                    "--label",
+                    "io.github.lbacik.agent-operator.exec-user=agent",
+                    image,
+                    *command,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert run.returncode == 0, run.stderr
+            self.container_id = run.stdout.strip()
+            # The Offline Read runs without the environment, so the repository
+            # and capabilities live on the volume like the harness writes them.
+            # Eligible issues are seeded closed, so no Claim takes an issue.
+            config = {"repository": repository, "capabilities": list(capabilities)}
+            script = (
+                "import json, os\n"
+                "def put(name, doc):\n"
+                "    path = '/data/' + name\n"
+                "    open(path + '.tmp', 'w').write(json.dumps(doc))\n"
+                "    os.replace(path + '.tmp', path)\n"
+                f"put('agent-operator-contract.config.json', {config!r})\n"
+            )
+            if eligible:
+                state = {
+                    "intake": "closed",
+                    "issues": {
+                        str(n): {"eligible": True, "title": f"#{n}"} for n in eligible
+                    },
+                }
+                script += f"put('agent-operator-contract.json', {state!r})\n"
+            written = subprocess.run(
+                ["docker", "exec", "-i", "--user", "agent", self.name, "python3", "-"],
+                input=script,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert written.returncode == 0, written.stderr
+        except BaseException:
+            try:
+                self.remove()
+            except BaseException:
+                pass
+            raise
 
     def stop(self) -> None:
         """Stop the Worker, skipping Docker's grace period."""
@@ -245,7 +259,12 @@ StubWorkerFactory = Callable[..., StubWorker]
 
 @pytest.fixture
 def stub_worker() -> Generator[StubWorkerFactory, None, None]:
-    """Create stub-producer Workers that are removed after the test."""
+    """Create stub-producer Workers that are removed after the test.
+
+    Docker tests run against the active Docker context, so point it at a
+    local daemon before running ``pytest -m docker`` to avoid creating
+    stub containers on a shared host.
+    """
     workers: list[StubWorker] = []
 
     def _make(
