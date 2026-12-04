@@ -922,6 +922,7 @@ class DockerContractHost:
             pending_stop=pending,
             recent_commands=tuple(commands),
             has_retained_attempt=has_retained,
+            repository=snapshot.identity.repository,
         )
 
     def _command_from_record(self, record: dict[str, Any]) -> StatusCommand:

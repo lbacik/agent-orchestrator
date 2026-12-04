@@ -42,6 +42,7 @@ class FakeHost:
         queues: Mapping[str, Sequence[QueueItem]] | None = None,
         queue_complete: Mapping[str, bool] | None = None,
         unavailable: Sequence[str] | None = None,
+        repositories: Mapping[str, str] | None = None,
     ) -> None:
         self._containers: list[DiscoveredContainer] = (
             list(containers) if containers is not None else []
@@ -78,6 +79,9 @@ class FakeHost:
         self._unavailable_reasons: dict[str, str] = {}
         for worker_name in self._unavailable:
             self._unavailable_reasons[worker_name] = "unknown"
+        self._repositories: dict[str, str] = (
+            dict(repositories) if repositories is not None else {}
+        )
         self._probe_seq: int = 0
         self._active_probes: dict[str, _ProbeRecord] = {}
         self.probe_start_counts: dict[str, int] = {}
@@ -227,6 +231,17 @@ class FakeHost:
     def queue_unavailable_reason(self, worker_name: str) -> str:
         """Return the configured unavailable reason for one Worker."""
         return self._unavailable_reasons.get(worker_name, "unknown")
+
+    def repository_for(self, worker_name: str) -> str:
+        """Return the Worker's Target Repository, defaulting per Worker."""
+        configured = self._repositories.get(worker_name)
+        if isinstance(configured, str) and configured:
+            return configured
+        return f"example-owner/{worker_name}"
+
+    def set_repository(self, worker_name: str, repository: str) -> None:
+        """Set the Target Repository one Worker's status reports."""
+        self._repositories[worker_name] = repository
 
     def set_capabilities(
         self, worker_name: str, capabilities: tuple[str, ...]
@@ -621,6 +636,11 @@ class FakeHost:
             )
         if not expect_repo:
             raise HostError("stop-failed", "Missing --expect-repo.")
+        if expect_repo.casefold() != self.repository_for(worker_name).casefold():
+            raise HostError(
+                "rejected",
+                f"Fake repository_mismatch: {container_id}.",
+            )
         self._ensure_drain_state(worker_name, target.docker_state)
         for existing in self._recent.get(worker_name, []):
             if existing.request_id == request_id:
@@ -667,6 +687,11 @@ class FakeHost:
             )
         if not expect_repo:
             raise HostError("resume-failed", "Missing --expect-repo.")
+        if expect_repo.casefold() != self.repository_for(worker_name).casefold():
+            raise HostError(
+                "rejected",
+                f"Fake repository_mismatch: {container_id}.",
+            )
         self._ensure_drain_state(worker_name, target.docker_state)
         for existing in self._recent.get(worker_name, []):
             if existing.request_id == request_id:
@@ -729,6 +754,7 @@ class FakeHost:
             pending_stop=self._pending_stop.get(worker_name),
             recent_commands=tuple(self._recent.get(worker_name, [])[:20]),
             has_retained_attempt=bool(self._retained.get(worker_name, False)),
+            repository=self.repository_for(worker_name),
         )
 
     def read_command(self, container_id: str, request_id: str) -> StatusCommand:

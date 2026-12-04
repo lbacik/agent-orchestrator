@@ -728,3 +728,47 @@ def test_docker_offline_reads_against_stub_producers(
     host.start(container_id)
     rows = {row.container_id: row for row in host.discover()}
     assert rows[container_id].docker_state == "running"
+@pytest.mark.docker
+def test_docker_drain_through_core_stop_accepted(
+    stub_image: str, stub_worker: StubWorkerFactory
+) -> None:
+    """A Drain through the core against stub producers has `stop` accepted."""
+    from agent_orchestrator.core import OrchestratorCore
+    from agent_orchestrator.state_store import StateStore
+    from tests.conftest import STUB_REPOSITORY
+
+    suffix = uuid.uuid4().hex[:8]
+    low = stub_worker(
+        stub_image,
+        worker_name=f"orch-drain-low-{suffix}",
+        capabilities=("queue",),
+    )
+    high = stub_worker(
+        stub_image,
+        worker_name=f"orch-drain-high-{suffix}",
+        capabilities=("queue",),
+    )
+    host = DockerContractHost(docker="docker")
+    core = OrchestratorCore(host, StateStore(None))
+    core.cycle()
+    core.set_selected(low.worker_name, True)
+    core.set_selected(high.worker_name, True)
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    for _ in range(5):
+        core.cycle()
+    status_low = host.read_status(low.container_id)
+    status_high = host.read_status(high.container_id)
+    assert status_low.repository == STUB_REPOSITORY
+    assert status_high.repository == STUB_REPOSITORY
+    closed = [
+        status
+        for status in (status_low, status_high)
+        if status.intake == "closed"
+    ]
+    assert closed != []
+    assert any(
+        command.kind == "stop" and command.request_id.startswith("orch-")
+        for status in (status_low, status_high)
+        for command in status.recent_commands
+    )

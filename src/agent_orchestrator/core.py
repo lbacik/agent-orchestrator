@@ -81,8 +81,6 @@ BACKOFF_BASE_MINUTES = 5.0
 BACKOFF_MAX_MINUTES = 60.0
 EARLY_EXIT_SECONDS = 120.0
 
-ROTATION_EXPECT_REPO = "orchestrator/rotation"
-
 _REQUEST_ID_RE = re.compile(REQUEST_ID_PATTERN)
 
 
@@ -1253,8 +1251,22 @@ class OrchestratorCore:
         request_resume = getattr(self._host, "request_resume", None)
         if request_resume is None:
             return False
+        expect_repo = self._expect_repo_for(container_id)
+        if not expect_repo:
+            self._log_rotation(
+                operation_id=operation_id,
+                worker_name=worker_name,
+                action="resume",
+                reason={
+                    "container_id": container_id,
+                    "request_id": resume_id,
+                    "error": "unknown",
+                },
+                outcome="failed",
+            )
+            return False
         try:
-            request_resume(container_id, resume_id, ROTATION_EXPECT_REPO)
+            request_resume(container_id, resume_id, expect_repo)
         except HostError as exc:
             if exc.outcome == "rejected":
                 try:
@@ -1794,23 +1806,51 @@ class OrchestratorCore:
         if pending is not None:
             request_id = pending.request_id
             operation_id_to_log = pending.operation_id or operation_id
+            expect_repo = pending.expect_repo
+            if not expect_repo:
+                resolved = self._expect_repo_for(victim_container_id)
+                if not resolved:
+                    self._log_rotation(
+                        operation_id=operation_id_to_log,
+                        worker_name=victim_name,
+                        action="drain",
+                        reason={
+                            "request_id": request_id,
+                            "error": "unknown",
+                        },
+                        outcome="failed",
+                    )
+                    return None
+                expect_repo = resolved
         else:
             request_id = self._new_orch_request_id()
             operation_id_to_log = operation_id
+            fresh_repo = self._expect_repo_for(victim_container_id)
+            if not fresh_repo:
+                self._log_rotation(
+                    operation_id=operation_id_to_log,
+                    worker_name=victim_name,
+                    action="drain",
+                    reason={
+                        "request_id": request_id,
+                        "error": "unknown",
+                    },
+                    outcome="failed",
+                )
+                return None
+            expect_repo = fresh_repo
             self._store.save_pending_command(
                 request_id,
                 victim_name,
                 victim_container_id,
                 "stop",
-                ROTATION_EXPECT_REPO,
+                expect_repo,
                 operation_id_to_log,
                 now,
             )
         request_stop = getattr(self._host, "request_stop")
         try:
-            request_stop(
-                victim_container_id, request_id, ROTATION_EXPECT_REPO
-            )
+            request_stop(victim_container_id, request_id, expect_repo)
         except HostError as exc:
             self._log_rotation(
                 operation_id=operation_id_to_log,
@@ -1841,21 +1881,53 @@ class OrchestratorCore:
         if pending is not None:
             request_id = pending.request_id
             operation_id_to_log = pending.operation_id or operation_id
+            expect_repo = pending.expect_repo
+            if not expect_repo:
+                resolved = self._expect_repo_for(container_id)
+                if not resolved:
+                    self._log_rotation(
+                        operation_id=operation_id_to_log,
+                        worker_name=worker_name,
+                        action="resume",
+                        reason={
+                            "container_id": container_id,
+                            "request_id": request_id,
+                            "error": "unknown",
+                        },
+                        outcome="failed",
+                    )
+                    return None
+                expect_repo = resolved
         else:
             request_id = self._new_orch_request_id()
             operation_id_to_log = operation_id
+            fresh_repo = self._expect_repo_for(container_id)
+            if not fresh_repo:
+                self._log_rotation(
+                    operation_id=operation_id_to_log,
+                    worker_name=worker_name,
+                    action="resume",
+                    reason={
+                        "container_id": container_id,
+                        "request_id": request_id,
+                        "error": "unknown",
+                    },
+                    outcome="failed",
+                )
+                return None
+            expect_repo = fresh_repo
             self._store.save_pending_command(
                 request_id,
                 worker_name,
                 container_id,
                 "resume",
-                ROTATION_EXPECT_REPO,
+                expect_repo,
                 operation_id_to_log,
                 now,
             )
         request_resume = getattr(self._host, "request_resume")
         try:
-            request_resume(container_id, request_id, ROTATION_EXPECT_REPO)
+            request_resume(container_id, request_id, expect_repo)
         except HostError as exc:
             self._log_rotation(
                 operation_id=operation_id_to_log,
@@ -1917,11 +1989,17 @@ class OrchestratorCore:
             request_stop = getattr(self._host, "request_stop", None)
             if request_stop is None:
                 continue
+            expect_repo = pending.expect_repo
+            if not expect_repo:
+                resolved = self._expect_repo_for(container.container_id)
+                if not resolved:
+                    continue
+                expect_repo = resolved
             try:
                 request_stop(
                     container.container_id,
                     pending.request_id,
-                    pending.expect_repo or ROTATION_EXPECT_REPO,
+                    expect_repo,
                 )
             except HostError as exc:
                 self._log_rotation(
@@ -2064,11 +2142,17 @@ class OrchestratorCore:
             request_resume = getattr(self._host, "request_resume", None)
             if request_resume is None:
                 continue
+            expect_repo = pending.expect_repo
+            if not expect_repo:
+                resolved = self._expect_repo_for(container.container_id)
+                if not resolved:
+                    continue
+                expect_repo = resolved
             try:
                 request_resume(
                     container.container_id,
                     pending.request_id,
-                    pending.expect_repo or ROTATION_EXPECT_REPO,
+                    expect_repo,
                 )
             except HostError as exc:
                 self._log_rotation(
@@ -2238,6 +2322,20 @@ class OrchestratorCore:
             return read_status(container.container_id)  # type: ignore[no-any-return]
         except Exception:
             return None
+
+    def _expect_repo_for(self, container_id: str) -> str | None:
+        """Return the Worker's own repository from its status, if known."""
+        read_status = getattr(self._host, "read_status", None)
+        if read_status is None:
+            return None
+        try:
+            status: WorkerStatus = read_status(container_id)
+        except Exception:
+            return None
+        repository = getattr(status, "repository", "")
+        if isinstance(repository, str) and repository:
+            return repository
+        return None
 
     def _read_offline_attempts(
         self, container: DiscoveredContainer
