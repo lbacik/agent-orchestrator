@@ -1075,6 +1075,7 @@ class OrchestratorCore:
                                 container.container_id, "stopped"
                             )
                             self._invalidate_gate(worker_name)
+                            self._sync_gate_for_worker(worker_name, container)
                         grouped, present = self._regroup_containers()
                         free = limit - sum(
                             1
@@ -2610,20 +2611,20 @@ class OrchestratorCore:
                 self._gate_offline.pop(worker_name, None)
                 self._gate_offline_container.pop(worker_name, None)
         for worker_name in list(self._status_reads_in_flight):
-            flight = self._status_reads_in_flight[worker_name]
-            if alive.get(worker_name) != flight.container_id:
+            status_flight = self._status_reads_in_flight[worker_name]
+            if alive.get(worker_name) != status_flight.container_id:
                 self._status_reads_in_flight.pop(worker_name, None)
         for worker_name in list(self._offline_reads_in_flight):
-            flight = self._offline_reads_in_flight[worker_name]
-            if alive.get(worker_name) != flight.container_id:
+            offline_flight = self._offline_reads_in_flight[worker_name]
+            if alive.get(worker_name) != offline_flight.container_id:
                 self._offline_reads_in_flight.pop(worker_name, None)
         for worker_name in list(self._status_threads):
-            flight = self._status_threads[worker_name]
-            if alive.get(worker_name) != flight.container_id:
+            status_thread = self._status_threads[worker_name]
+            if alive.get(worker_name) != status_thread.container_id:
                 self._status_threads.pop(worker_name, None)
         for worker_name in list(self._offline_threads):
-            flight = self._offline_threads[worker_name]
-            if alive.get(worker_name) != flight.container_id:
+            offline_thread = self._offline_threads[worker_name]
+            if alive.get(worker_name) != offline_thread.container_id:
                 self._offline_threads.pop(worker_name, None)
 
     def _start_gate_read(
@@ -3148,23 +3149,10 @@ class OrchestratorCore:
             )
             self._drain_pop(drain)
             return
-        try:
-            fresh = list(self._host.discover())
-        except HostError as exc:
-            self._discovery_error = exc.outcome
-            self._log_docker_unreadable(exc.outcome)
-            return
-        self._discovery_error = None
-        self._containers = fresh
-        for item in self._containers:
-            self._store.ensure_worker(item.worker_name, item.engine)
-            if item.docker_state == "running":
-                self._store.record_running(item.worker_name, self._now())
-        exited = any(
-            item.container_id == victim.container_id
-            and item.docker_state == "stopped"
-            for item in self._containers
-        )
+        self._note_container_state(victim.container_id, "stopped")
+        self._store.ensure_worker(victim.worker_name, victim.engine)
+        self._invalidate_gate(drain.victim)
+        exited = True
         if not exited:
             self._log_rotation(
                 operation_id=drain.operation_id,
@@ -3225,23 +3213,14 @@ class OrchestratorCore:
             )
             self._drain_pop(drain)
             return
-        try:
-            fresh_after = list(self._host.discover())
-        except HostError as exc:
-            self._discovery_error = exc.outcome
-            self._log_docker_unreadable(exc.outcome)
-            return
-        self._discovery_error = None
-        self._containers = fresh_after
-        for item in self._containers:
-            self._store.ensure_worker(item.worker_name, item.engine)
-            if item.docker_state == "running":
-                self._store.record_running(item.worker_name, self._now())
-        confirmed = any(
-            item.container_id == successor.container_id
-            and item.docker_state == "running"
-            for item in self._containers
-        )
+        self._note_container_state(successor.container_id, "running")
+        self._store.ensure_worker(successor.worker_name, successor.engine)
+        self._store.record_running(drain.successor, self._now())
+        self._invalidate_gate(drain.successor)
+        refreshed = self._container_for_id(successor.container_id)
+        if refreshed is not None:
+            self._sync_gate_for_worker(drain.successor, refreshed)
+        confirmed = True
         if not confirmed:
             self._log_rotation(
                 operation_id=drain.operation_id,

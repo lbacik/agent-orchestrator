@@ -7,8 +7,10 @@ from agent_orchestrator.core import OrchestratorCore
 from agent_orchestrator.host import (
     AttemptSummary,
     DiscoveredContainer,
+    HostError,
     QueueItem,
     QueueReading,
+    QueueUnavailableError,
     WorkerStatus,
 )
 from agent_orchestrator.state_store import StateStore
@@ -64,9 +66,19 @@ class HangingGateHost:
         self.discover_calls = 0
         self.blocking_status_calls: list[str] = []
         self.blocking_offline_calls: list[str] = []
+        self.start_calls: list[str] = []
+        self._queues: dict[str, tuple[QueueItem, ...]] = {}
+        self._reads: dict[str, str] = {}
         self._seq = 0
         self.hung_status: set[str] = set()
         self.hung_offline: set[str] = set()
+
+    def _worker_for(self, container_id: str) -> str:
+        """Return the Worker owning a container, or raise unavailable."""
+        for container in self._containers:
+            if container.container_id == container_id:
+                return container.worker_name
+        raise HostError("unavailable", f"Unknown container: {container_id}.")
 
     def discover(self) -> list[DiscoveredContainer]:
         """Return the inventory and record the call."""
@@ -74,17 +86,39 @@ class HangingGateHost:
         return list(self._containers)
 
     def read_queue(self, container_id: str) -> QueueReading:
-        """Return an empty queue (unused, keeps workers startable)."""
-        return QueueReading(items=(), complete=True)
+        """Return the stored queue items for one container."""
+        worker = self._worker_for(container_id)
+        return QueueReading(items=self._queues.get(worker, ()), complete=True)
 
     def start_queue_read(self, container_id: str) -> str:
-        """Start an already-finished empty queue read."""
+        """Start an already-finished queue read for one container."""
+        worker = self._worker_for(container_id)
         self._seq += 1
-        return f"q-{self._seq}"
+        read_id = f"q-{self._seq}"
+        self._reads[read_id] = worker
+        return read_id
 
     def poll_queue_read(self, read_id: str) -> QueueReading | None:
-        """Finish the empty queue read immediately."""
-        return QueueReading(items=(), complete=True)
+        """Finish the queue read immediately with the stored items."""
+        worker = self._reads.pop(read_id, "")
+        return QueueReading(items=self._queues.get(worker, ()), complete=True)
+
+    def start_probe(self, container_id: str) -> str:
+        """Start an already-finished probe for one stopped container."""
+        worker = self._worker_for(container_id)
+        self._seq += 1
+        read_id = f"p-{self._seq}"
+        self._reads[read_id] = worker
+        return read_id
+
+    def poll_probe(self, probe_id: str) -> QueueReading | None:
+        """Finish the probe immediately with the stored items."""
+        worker = self._reads.pop(probe_id, "")
+        if not worker:
+            raise QueueUnavailableError(
+                f"Unknown probe: {probe_id}.", reason="unknown"
+            )
+        return QueueReading(items=self._queues.get(worker, ()), complete=True)
 
     def read_status(self, container_id: str) -> WorkerStatus:
         """Blocking read that would look healthy if the core called it."""
@@ -100,34 +134,41 @@ class HangingGateHost:
 
     def start_status_read(self, container_id: str) -> str:
         """Start a status read; hung workers never answer."""
+        worker = self._worker_for(container_id)
         self._seq += 1
-        return f"s-{self._seq}-{container_id}"
+        read_id = f"s-{self._seq}"
+        self._reads[read_id] = worker
+        return read_id
 
     def poll_status_read(self, read_id: str) -> WorkerStatus | None:
         """Answer fast workers, hang forever for hung ones."""
-        container_id = read_id.rsplit("-", 1)[-1]
-        worker = container_id[2:] if container_id.startswith("c-") else container_id
-        if worker in self.hung_status or "slow" in read_id:
+        worker = self._reads.get(read_id, "")
+        if worker in self.hung_status:
             return None
+        self._reads.pop(read_id, None)
         return WorkerStatus(intake="open", instance_state="idle")
 
     def start_offline_read(self, container_id: str) -> str:
         """Start an offline read; hung workers never answer."""
+        worker = self._worker_for(container_id)
         self._seq += 1
-        return f"o-{self._seq}-{container_id}"
+        read_id = f"o-{self._seq}"
+        self._reads[read_id] = worker
+        return read_id
 
     def poll_offline_read(
         self, read_id: str
     ) -> tuple[AttemptSummary, ...] | None:
         """Answer fast workers, hang forever for hung ones."""
-        container_id = read_id.rsplit("-", 1)[-1]
-        worker = container_id[2:] if container_id.startswith("c-") else container_id
-        if worker in self.hung_offline or "slow" in read_id:
+        worker = self._reads.get(read_id, "")
+        if worker in self.hung_offline:
             return None
+        self._reads.pop(read_id, None)
         return ()
 
     def start(self, container_id: str) -> None:
-        """No-op start for discovery-count tests."""
+        """Record the start and flip the container to running."""
+        self.start_calls.append(container_id)
         for index, container in enumerate(self._containers):
             if container.container_id == container_id:
                 self._containers[index] = DiscoveredContainer(
@@ -153,8 +194,8 @@ class HangingGateHost:
     def set_queue_items(
         self, worker_name: str, items: Sequence[QueueItem]
     ) -> None:
-        """Compatibility no-op; queue reads stay empty."""
-        _ = (worker_name, items)
+        """Store the queue items returned by queue reads."""
+        self._queues[worker_name] = tuple(items)
 
 
 def make_core(
@@ -201,21 +242,32 @@ def test_gate_unknown_is_never_read_as_healthy() -> None:
 
     rows = {row.worker_name: row for row in core.worker_rows()}
     assert rows["slow"].status_headline != "Selected, stopped"
-    assert "slow" not in host._containers[0].container_id or True
     # RUN must not start a worker whose gate is unknown.
-    assert "c-slow" not in getattr(host, "start_calls", [])
+    assert host.start_calls == []
 
 
 def test_cycle_runs_at_most_one_discovery() -> None:
-    """Gate refreshes and starts share the cycle's single discovery."""
-    host = HangingGateHost([stopped("alpha"), stopped("beta")])
+    """A RUN start shares the cycle's single discovery.
+
+    Beta's queue is cached while running, then beta stops externally;
+    the next cycle restarts it with exactly one discovery and no
+    blocking gate read.
+    """
+    host = HangingGateHost([running("alpha"), running("beta")])
+    host.set_queue_items("alpha", [QueueItem("org/repo", 1)])
+    host.set_queue_items("beta", [QueueItem("org/repo", 2)])
     core, _current = make_core(host, utc())
     core.set_selected("alpha", True)
     core.set_selected("beta", True)
+    core.set_running_limit(2)
+    core.set_run_enabled(True)
+    core.cycle()
+    assert host.start_calls == []
 
+    host.stop("c-beta")
     before = host.discover_calls
     core.cycle()
     assert host.discover_calls == before + 1
-    before = host.discover_calls
-    core.cycle()
-    assert host.discover_calls == before + 1
+    assert host.start_calls == ["c-beta"]
+    assert host.blocking_status_calls == []
+    assert host.blocking_offline_calls == []
