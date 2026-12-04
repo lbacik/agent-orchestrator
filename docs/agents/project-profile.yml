@@ -1,10 +1,12 @@
 # Project Profile (schema 2): the Validation Contract coding-agent Workers
 # run on this repository (agent-forge instance agent-orchestrator-rex,
 # Workflows `implement` and `merge`). It mirrors the `check` job of
-# .github/workflows/ci.yml, so it is red exactly when CI is:
+# .github/workflows/ci.yml, so it is red exactly when that job is:
 #   uv sync --locked; uv run --locked pytest; uv run --locked mypy
 # `--junit-xml` is added for evidence. Python 3.13 with uv, as
-# `.python-version` and `requires-python` say.
+# `.python-version` and `requires-python` say. The `docker` job of ci.yml
+# (Docker-marked tests against stub producers) is not part of it: Workers
+# have no Docker daemon, and there those tests skip.
 schema: 2
 language: python
 working_directory: "."

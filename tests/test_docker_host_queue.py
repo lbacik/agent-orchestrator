@@ -24,7 +24,7 @@ REPO = "example-owner/example-repo"
 
 
 def _instance(container_id: str, *, state: str) -> contract_client.Instance:
-    """Build one Fleet member for the mocked discovery."""
+    """Build one discovered Worker for the mocked discovery."""
     return contract_client.Instance(
         name="alpha",
         container_id=container_id,
@@ -205,6 +205,48 @@ def test_invalid_queue_list_result_is_unavailable(
         host.read_queue("cid-alpha")
 
 
+def _reply_for(repository: str) -> contract_client.ExecResult:
+    """A one-item `queue list` reply naming the given repository."""
+    doc = {
+        "contract": "1.3",
+        "ok": True,
+        "result": {
+            "complete": True,
+            "count": {"basis": "measured", "unit": "count", "value": 1},
+            "items": [
+                {"kind": "issue", "lane": "sweep", "number": 3, "repository": repository}
+            ],
+            "observed_at": "2026-11-06T09:12:03Z",
+        },
+    }
+    return contract_client.ExecResult(
+        exit_code=0, stdout=(json.dumps(doc) + "\n").encode(), stderr=b""
+    )
+
+
+def test_item_of_another_repository_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An item outside the Target Repository never reaches Demand."""
+    _online(monkeypatch, ["queue"], _reply_for("someone-else/other-repo"))
+    host = DockerContractHost(docker="docker")
+
+    with pytest.raises(QueueUnavailableError):
+        host.read_queue("cid-alpha")
+
+
+def test_item_repository_is_compared_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A differently cased repository is the Target Repository's spelling."""
+    _online(monkeypatch, ["queue"], _reply_for(REPO.upper()))
+    host = DockerContractHost(docker="docker")
+
+    reading = host.read_queue("cid-alpha")
+
+    assert _keys(reading) == [f"{REPO}#3"]
+
+
 def test_queue_list_on_stopped_worker_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -224,7 +266,7 @@ def test_queue_list_on_stopped_worker_is_unavailable(
 def test_queue_list_for_unknown_container_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A container that left the Inventory is unavailable."""
+    """A Worker that left the Inventory is unavailable."""
     _with_fleet(monkeypatch, _instance("cid-other", state="running"))
     host = DockerContractHost(docker="docker")
 
@@ -495,7 +537,7 @@ def test_probe_past_its_timeout_is_unavailable(
     with pytest.raises(QueueUnavailableError):
         host.poll_probe(probe_id)
 
-    # The lane is free again for the next Probe.
+    # Another Probe may start again.
     docker.let_go()
     _poll_until_done(host, host.start_probe("cid-alpha"))
 

@@ -46,6 +46,7 @@ class _RunningProbe:
     stderr: IO[bytes]
     container_name: str
     deadline: float
+    repository: str
 
     def close(self) -> None:
         """Release the output files."""
@@ -124,12 +125,18 @@ def _error_for_client(exc: Exception) -> HostError:
     return HostError("unavailable", str(exc) or "docker unavailable")
 
 
-def _queue_reading(result: contract_client.ExecResult) -> QueueReading:
+def _queue_reading(
+    result: contract_client.ExecResult, repository: str
+) -> QueueReading:
     """Map a ``queue list`` reply, online or from a Probe, to a QueueReading.
 
-    The reading is complete only when the producer saw the whole tracker and
-    listed every item it counted: the domain counts items, so a list capped
-    below ``count`` is a lower bound like an incomplete tracker read.
+    Every item must belong to the Worker's Target Repository, compared
+    case-insensitively (spec 7.7), and keeps that repository's spelling so
+    Demand keys match across Workers; any other item makes the reading
+    unavailable. The reading is complete only when the producer saw the
+    whole tracker and listed every item it counted: the domain counts items,
+    so a list capped below ``count`` is a lower bound like an incomplete
+    tracker read.
     """
     try:
         envelope = contract_client.interpret(result)
@@ -148,8 +155,17 @@ def _queue_reading(result: contract_client.ExecResult) -> QueueReading:
     problems = contract_documents.validate_queue_list(doc)
     if problems or not isinstance(doc, dict):
         raise QueueUnavailableError(f"queue list result is invalid: {problems}")
+    foreign = [
+        entry["repository"]
+        for entry in doc["items"]
+        if entry["repository"].casefold() != repository.casefold()
+    ]
+    if foreign:
+        raise QueueUnavailableError(
+            f"queue list names items outside {repository}: {sorted(set(foreign))}"
+        )
     items = tuple(
-        QueueItem(repository=entry["repository"], number=entry["number"])
+        QueueItem(repository=repository, number=entry["number"])
         for entry in doc["items"]
     )
     complete = doc["complete"] is True and len(items) >= doc["count"]["value"]
@@ -230,7 +246,7 @@ class DockerContractHost:
             identity = self._read_online(instance, ["identity"], "identity")
         except HostError as exc:
             raise QueueUnavailableError(f"identity unreadable: {exc}") from exc
-        self._require_queue_capability(identity)
+        repository = self._require_queue_capability(identity)
         try:
             result = contract_client.invoke(
                 self._docker,
@@ -240,7 +256,7 @@ class DockerContractHost:
             )
         except Exception as exc:
             raise QueueUnavailableError(f"queue list failed: {exc}") from exc
-        return _queue_reading(result)
+        return _queue_reading(result, repository)
 
     def start(self, container_id: str) -> None:
         """Start one stopped container with Docker `start`."""
@@ -362,7 +378,7 @@ class DockerContractHost:
             identity = self._read_offline(instance, ["identity"], "identity")
         except HostError as exc:
             raise QueueUnavailableError(f"identity unreadable: {exc}") from exc
-        self._require_queue_capability(identity)
+        repository = self._require_queue_capability(identity)
         try:
             target = contract_client.inspect_probe_target(
                 self._docker, instance, timeout=self._timeout
@@ -394,6 +410,7 @@ class DockerContractHost:
             stderr=stderr,
             container_name=name,
             deadline=time.monotonic() + self._queue_timeout,
+            repository=repository,
         )
         return name
 
@@ -431,7 +448,7 @@ class DockerContractHost:
             )
         finally:
             probe.close()
-        return _queue_reading(result)
+        return _queue_reading(result, probe.repository)
 
     def request_stop(
         self, container_id: str, request_id: str, expect_repo: str
@@ -508,9 +525,14 @@ class DockerContractHost:
         except HostError as exc:
             raise QueueUnavailableError(str(exc)) from exc
 
-    def _require_queue_capability(self, identity: dict[str, Any]) -> None:
-        """Refuse a Worker whose ``identity`` does not advertise ``queue``."""
+    def _require_queue_capability(self, identity: dict[str, Any]) -> str:
+        """Refuse a Worker whose ``identity`` does not advertise ``queue``.
+
+        Returns the Worker's Target Repository from the same ``identity``.
+        """
         try:
+            # The client's capability gate covers reads such as `queue list`
+            # too, despite its name.
             contract_client.ensure_mutation_allowed(
                 identity, QUEUE_CAPABILITY, what="queue list"
             )
@@ -518,6 +540,10 @@ class DockerContractHost:
             if exc.code == "client.unsupported_capability":
                 raise QueueUnsupportedError(str(exc)) from exc
             raise QueueUnavailableError(str(exc)) from exc
+        repository = identity.get("repository")
+        if not isinstance(repository, str) or not repository:
+            raise QueueUnavailableError("identity names no Target Repository.")
+        return repository
 
     def _remove_probe_container(self, name: str) -> None:
         """Remove a Probe container that outlived its budget, best effort."""
