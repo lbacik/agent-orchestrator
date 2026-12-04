@@ -292,3 +292,22 @@ class Host(Protocol):
         Raises HostError when the read failed or ran past its budget.
         """
         ...
+
+    def start_command_read(self, container_id: str, request_id: str) -> str:
+        """Start a background command read and return its read id.
+
+        The call never blocks waiting for the read to finish; the result
+        is collected later with ``poll_command_read``. Reads for different
+        Workers run independently, so a slow read never delays another.
+        A read still running past its budget stays unknown, never healthy.
+        """
+        ...
+
+    def poll_command_read(self, read_id: str) -> StatusCommand | None:
+        """Return a started command read's result, or None while it runs.
+
+        Returns the StatusCommand once the read has finished. Returns None
+        when the read has not finished yet; the caller must not block.
+        Raises HostError when the read failed or ran past its budget.
+        """
+        ...

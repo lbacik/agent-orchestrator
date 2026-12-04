@@ -41,6 +41,15 @@ class _GateReadRecord:
     container_id: str
 
 
+@dataclass
+class _CommandReadRecord:
+    """One started command read that has not been polled to completion."""
+
+    worker_name: str
+    container_id: str
+    request_id: str
+
+
 class FakeHost:
     """In-memory Host for tests and local runs. Records discovery calls."""
 
@@ -107,6 +116,11 @@ class FakeHost:
         self._active_offline_reads: dict[str, _GateReadRecord] = {}
         self.hold_offline_reads: bool = False
         self._hung_offline: set[str] = set()
+        self._command_read_seq: int = 0
+        self._active_command_reads: dict[str, _CommandReadRecord] = {}
+        self.hold_command_reads: bool = False
+        self._hung_command: set[str] = set()
+        self.command_reads: list[tuple[str, str]] = []
         # Drain rotation state per Worker name.
         self._intakes: dict[str, str] = {}
         self._instance_states: dict[str, str] = {}
@@ -390,6 +404,13 @@ class FakeHost:
             self._hung_offline.add(worker_name)
         else:
             self._hung_offline.discard(worker_name)
+
+    def set_command_hung(self, worker_name: str, hung: bool = True) -> None:
+        """Make background command reads for one Worker hang until cleared."""
+        if hung:
+            self._hung_command.add(worker_name)
+        else:
+            self._hung_command.discard(worker_name)
 
     def start_status_read(self, container_id: str) -> str:
         """Start a non-blocking status read."""
@@ -903,6 +924,53 @@ class FakeHost:
             if command.request_id == request_id:
                 return command
         raise HostError("rejected", f"Unknown command: {request_id}.")
+
+    def start_command_read(self, container_id: str, request_id: str) -> str:
+        """Start a non-blocking command read."""
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "unavailable", f"Unknown container: {container_id}."
+            )
+        self.command_reads.append((container_id, request_id))
+        self.calls.append(("command", container_id))
+        self.call_order.append(("command", container_id))
+        self._command_read_seq += 1
+        read_id = f"cread-{self._command_read_seq}"
+        self._active_command_reads[read_id] = _CommandReadRecord(
+            worker_name=target.worker_name,
+            container_id=container_id,
+            request_id=request_id,
+        )
+        return read_id
+
+    def poll_command_read(self, read_id: str) -> StatusCommand | None:
+        """Return a started command read's result, or None while it hangs."""
+        record = self._active_command_reads.get(read_id)
+        if record is None:
+            raise HostError("unavailable", f"Unknown command read: {read_id}.")
+        if self.hold_command_reads or record.worker_name in self._hung_command:
+            return None
+        del self._active_command_reads[read_id]
+        target: DiscoveredContainer | None = None
+        for container in self._containers:
+            if container.container_id == record.container_id:
+                target = container
+                break
+        if target is None:
+            raise HostError(
+                "unavailable", f"Unknown container: {record.container_id}."
+            )
+        worker_name = target.worker_name
+        self._ensure_drain_state(worker_name, target.docker_state)
+        for command in self._recent.get(worker_name, []):
+            if command.request_id == record.request_id:
+                return command
+        raise HostError("rejected", f"Unknown command: {record.request_id}.")
 
     # Test helpers for Intake, Attempt and recent_commands.
 

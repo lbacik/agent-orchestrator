@@ -132,6 +132,18 @@ class _RunningOfflineRead:
     error: BaseException | None = None
 
 
+@dataclass
+class _RunningCommandRead:
+    """One background command read and where its outcome lands."""
+
+    thread: threading.Thread
+    deadline: float
+    container_id: str
+    request_id: str
+    result: StatusCommand | None = None
+    error: BaseException | None = None
+
+
 def _parse_time(value: str) -> datetime:
     """Parse a contract ``Z`` timestamp into an aware datetime."""
     text = value.strip()
@@ -364,6 +376,7 @@ class DockerContractHost:
         self._queue_reads: dict[str, _RunningQueueRead] = {}
         self._status_reads: dict[str, _RunningStatusRead] = {}
         self._offline_reads: dict[str, _RunningOfflineRead] = {}
+        self._command_reads: dict[str, _RunningCommandRead] = {}
         self._fleet_by_id: dict[str, contract_client.Instance] = {}
 
     @property
@@ -498,6 +511,52 @@ class DockerContractHost:
                 raise record.error
             raise HostError(
                 "unavailable", f"offline read failed: {record.error}"
+            ) from record.error
+        assert record.result is not None
+        return record.result
+
+    def start_command_read(self, container_id: str, request_id: str) -> str:
+        """Start a background command read, never blocking."""
+        read_id = f"cread-{uuid.uuid4().hex[:12]}"
+        deadline = (
+            time.monotonic() + self._timeout * 2.0 + self._queue_timeout
+        )
+        record = _RunningCommandRead(
+            thread=threading.Thread(daemon=True, target=lambda: None),
+            deadline=deadline,
+            container_id=container_id,
+            request_id=request_id,
+        )
+
+        def _run() -> None:
+            try:
+                record.result = self.read_command(container_id, request_id)
+            except BaseException as exc:  # noqa: BLE001 - ferried to poll
+                record.error = exc
+
+        record.thread = threading.Thread(daemon=True, target=_run)
+        self._command_reads[read_id] = record
+        record.thread.start()
+        return read_id
+
+    def poll_command_read(self, read_id: str) -> StatusCommand | None:
+        """Return a finished command read, or None while it runs."""
+        record = self._command_reads.get(read_id)
+        if record is None:
+            raise HostError("unavailable", f"Unknown command read: {read_id}.")
+        if record.thread.is_alive():
+            if time.monotonic() < record.deadline:
+                return None
+            del self._command_reads[read_id]
+            raise HostError(
+                "unavailable", f"Command read {read_id} timed out."
+            )
+        del self._command_reads[read_id]
+        if record.error is not None:
+            if isinstance(record.error, HostError):
+                raise record.error
+            raise HostError(
+                "unavailable", f"command read failed: {record.error}"
             ) from record.error
         assert record.result is not None
         return record.result
