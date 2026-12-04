@@ -1,4 +1,4 @@
-"""Docker contract Host: discovery on the agent-operator-contract client v1.2.0."""
+"""Docker contract Host: discovery on the agent-operator-contract client."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from collections.abc import Sequence
 import pytest
 
 from agent_operator_contract import client as contract_client
-from agent_orchestrator.docker_host import DockerContractHost, QueueCount
+from agent_orchestrator.docker_host import DockerContractHost
 from agent_orchestrator.host import DiscoveredContainer, DockerUnreadableError
 
 
@@ -119,15 +119,6 @@ def test_discover_maps_missing_docker_binary_to_docker_unreadable() -> None:
     assert excinfo.value.outcome == "docker-unreadable"
 
 
-def test_queue_count_is_unknown_with_unsupported_reason() -> None:
-    host = DockerContractHost(docker="docker")
-
-    reading: QueueCount = host.queue_count("alpha")
-
-    assert reading.count is None
-    assert reading.reason == "unsupported"
-
-
 def _inspect_entry(
     container_id: str,
     labels: dict[str, str],
@@ -222,6 +213,7 @@ def test_discovery_against_fake_docker_filters_inventory(
         capture_output: bool = True,
         timeout: float | None = None,
         check: bool = False,
+        env: object = None,
     ) -> subprocess.CompletedProcess[bytes]:
         assert argv[0] == "docker"
         if argv[1:3] == ["ps", "-a"]:

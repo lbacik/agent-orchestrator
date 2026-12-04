@@ -7,7 +7,7 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.2.0",
+    "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.3.0",
     "fastapi>=0.165.0",
     "jinja2>=3.1.6",
     "uvicorn>=0.55.0",
