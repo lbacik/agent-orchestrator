@@ -75,6 +75,9 @@ class FakeHost:
                     items=tuple(items), complete=complete
                 )
         self._unavailable: set[str] = set(unavailable) if unavailable else set()
+        self._unavailable_reasons: dict[str, str] = {}
+        for worker_name in self._unavailable:
+            self._unavailable_reasons[worker_name] = "unknown"
         self._probe_seq: int = 0
         self._active_probes: dict[str, _ProbeRecord] = {}
         self.probe_start_counts: dict[str, int] = {}
@@ -204,13 +207,26 @@ class FakeHost:
         self._queues[worker_name] = reading
 
     def set_queue_unavailable(
-        self, worker_name: str, unavailable: bool = True
+        self, worker_name: str, unavailable: bool = True, reason: str = "unknown"
     ) -> None:
-        """Make the next online and Probe reads for a Worker fail or succeed."""
+        """Make the next online and Probe reads for a Worker fail or succeed.
+
+        ``reason`` is the QueueUnavailableError reason kept as is, shown with
+        the unknown Queue Count (``unknown`` when this version does not know
+        it). Host-side reasons are ``instance_running``, ``timeout`` and
+        ``docker``; producer reasons come from ``details.reason`` such as
+        ``tracker_unreachable``.
+        """
         if unavailable:
             self._unavailable.add(worker_name)
+            self._unavailable_reasons[worker_name] = reason
         else:
             self._unavailable.discard(worker_name)
+            self._unavailable_reasons.pop(worker_name, None)
+
+    def queue_unavailable_reason(self, worker_name: str) -> str:
+        """Return the configured unavailable reason for one Worker."""
+        return self._unavailable_reasons.get(worker_name, "unknown")
 
     def set_capabilities(
         self, worker_name: str, capabilities: tuple[str, ...]
@@ -251,14 +267,17 @@ class FakeHost:
                 target = container
                 break
         if target is None:
-            raise QueueUnavailableError(f"Unknown container: {container_id}.")
+            raise QueueUnavailableError(
+                f"Unknown container: {container_id}.", reason="unknown"
+            )
         if "queue" not in target.capabilities:
             raise QueueUnsupportedError(
                 f"Worker {target.worker_name} has no queue capability."
             )
         if target.worker_name in self._unavailable:
             raise QueueUnavailableError(
-                f"Queue read unavailable for Worker {target.worker_name}."
+                f"Queue read unavailable for Worker {target.worker_name}.",
+                reason=self.queue_unavailable_reason(target.worker_name),
             )
         reading = self._queues.get(target.worker_name)
         if reading is None:
@@ -319,7 +338,8 @@ class FakeHost:
             )
         if target.worker_name in self._unavailable:
             raise QueueUnavailableError(
-                f"Queue read unavailable for Worker {target.worker_name}."
+                f"Queue read unavailable for Worker {target.worker_name}.",
+                reason=self.queue_unavailable_reason(target.worker_name),
             )
         reading = self._queues.get(target.worker_name)
         if reading is None:
@@ -998,7 +1018,9 @@ class FakeHost:
                 target = container
                 break
         if target is None:
-            raise QueueUnavailableError(f"Unknown container: {container_id}.")
+            raise QueueUnavailableError(
+                f"Unknown container: {container_id}.", reason="unknown"
+            )
         if "queue" not in target.capabilities:
             raise QueueUnsupportedError(
                 f"Worker {target.worker_name} has no queue capability."
@@ -1019,7 +1041,9 @@ class FakeHost:
         """Return a Probe's result, or None while the Probe still runs."""
         record = self._active_probes.get(probe_id)
         if record is None:
-            raise QueueUnavailableError(f"Unknown probe: {probe_id}.")
+            raise QueueUnavailableError(
+                f"Unknown probe: {probe_id}.", reason="unknown"
+            )
         if self.hold_probes:
             return None
         del self._active_probes[probe_id]
@@ -1030,7 +1054,7 @@ class FakeHost:
                 break
         if target is None:
             raise QueueUnavailableError(
-                f"Unknown container: {record.container_id}."
+                f"Unknown container: {record.container_id}.", reason="unknown"
             )
         if "queue" not in target.capabilities:
             raise QueueUnsupportedError(
@@ -1038,7 +1062,8 @@ class FakeHost:
             )
         if target.worker_name in self._unavailable:
             raise QueueUnavailableError(
-                f"Probe failed for Worker {target.worker_name}."
+                f"Probe failed for Worker {target.worker_name}.",
+                reason=self.queue_unavailable_reason(target.worker_name),
             )
         reading = self._queues.get(target.worker_name)
         if reading is None:

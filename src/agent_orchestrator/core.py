@@ -13,6 +13,8 @@ from agent_orchestrator.allocation import (
     rank_workers,
     uncovered_by_rank,
 )
+from agent_operator_contract import documents as contract_documents
+
 from agent_orchestrator.host import (
     ORCH_REQUEST_PREFIX,
     REQUEST_ID_PATTERN,
@@ -51,6 +53,30 @@ QUEUE_STALE_SECONDS = 600.0
 # aligned with the refresh throttle so a hung read times out by next due.
 ONLINE_QUEUE_BUDGET_SECONDS = 60.0
 PROBE_REFRESH_SECONDS = 120.0
+
+HOST_QUEUE_REASONS: tuple[str, ...] = ("instance_running", "timeout", "docker")
+
+
+def _display_queue_reason(raw: str | None) -> str:
+    if isinstance(raw, str) and raw:
+        if raw.startswith("native."):
+            suffix = raw[len("native."):]
+            if suffix:
+                return raw
+        if raw in contract_documents.UNAVAILABLE_REASONS:
+            return raw
+        if raw in HOST_QUEUE_REASONS:
+            return raw
+        if raw in ("unsupported", "stale"):
+            return raw
+    return "unknown"
+
+
+def _queue_unavailable_reason(exc: BaseException) -> str:
+    raw = getattr(exc, "reason", "unknown")
+    if isinstance(raw, str) and raw:
+        return raw
+    return "unknown"
 BACKOFF_BASE_MINUTES = 5.0
 BACKOFF_MAX_MINUTES = 60.0
 EARLY_EXIT_SECONDS = 120.0
@@ -3190,13 +3216,13 @@ class OrchestratorCore:
                     reason="unsupported",
                 )
                 continue
-            except QueueUnavailableError:
+            except QueueUnavailableError as exc:
                 self._queue_cache[worker_name] = _QueueEntry(
                     items=None,
                     complete=True,
                     read_at=None,
                     checked_at=now,
-                    reason="unavailable",
+                    reason=_queue_unavailable_reason(exc),
                 )
                 continue
             except Exception:
@@ -3205,7 +3231,7 @@ class OrchestratorCore:
                     complete=True,
                     read_at=None,
                     checked_at=now,
-                    reason="unavailable",
+                    reason="unknown",
                 )
                 continue
             self._queue_reads_in_flight[worker_name] = _QueueReadInFlight(
@@ -3232,13 +3258,13 @@ class OrchestratorCore:
             )
             del self._queue_reads_in_flight[worker_name]
             return
-        except QueueUnavailableError:
+        except QueueUnavailableError as exc:
             self._queue_cache[worker_name] = _QueueEntry(
                 items=None,
                 complete=True,
                 read_at=None,
                 checked_at=now,
-                reason="unavailable",
+                reason=_queue_unavailable_reason(exc),
             )
             del self._queue_reads_in_flight[worker_name]
             return
@@ -3248,7 +3274,7 @@ class OrchestratorCore:
                 complete=True,
                 read_at=None,
                 checked_at=now,
-                reason="unavailable",
+                reason="unknown",
             )
             del self._queue_reads_in_flight[worker_name]
             return
@@ -3260,7 +3286,7 @@ class OrchestratorCore:
                     complete=True,
                     read_at=None,
                     checked_at=now,
-                    reason="unavailable",
+                    reason="timeout",
                 )
                 del self._queue_reads_in_flight[worker_name]
             return
@@ -3315,17 +3341,22 @@ class OrchestratorCore:
             )
             self._probe_in_flight = None
             return
-        except QueueUnavailableError:
+        except QueueUnavailableError as exc:
+            raw = _queue_unavailable_reason(exc)
             self._queue_cache[worker_name] = _QueueEntry(
                 items=None,
                 complete=True,
                 read_at=None,
                 checked_at=now,
-                reason="unavailable",
+                reason=raw,
             )
             self._log_probe(
                 worker_name=worker_name,
-                reason={"container_id": container_id, "error": "unavailable"},
+                reason={
+                    "container_id": container_id,
+                    "error": "unavailable",
+                    "reason": raw,
+                },
                 outcome="unavailable",
             )
             self._probe_in_flight = None
@@ -3336,11 +3367,15 @@ class OrchestratorCore:
                 complete=True,
                 read_at=None,
                 checked_at=now,
-                reason="unavailable",
+                reason="unknown",
             )
             self._log_probe(
                 worker_name=worker_name,
-                reason={"container_id": container_id, "error": "unavailable"},
+                reason={
+                    "container_id": container_id,
+                    "error": "unavailable",
+                    "reason": "unknown",
+                },
                 outcome="unavailable",
             )
             self._probe_in_flight = None
@@ -3440,19 +3475,21 @@ class OrchestratorCore:
                 self._probe_last_start[worker_name] = now
                 self._probe_cursor = worker_name
                 return
-            except QueueUnavailableError:
+            except QueueUnavailableError as exc:
+                raw = _queue_unavailable_reason(exc)
                 self._queue_cache[worker_name] = _QueueEntry(
                     items=None,
                     complete=True,
                     read_at=None,
                     checked_at=now,
-                    reason="unavailable",
+                    reason=raw,
                 )
                 self._log_probe(
                     worker_name=worker_name,
                     reason={
                         "container_id": container.container_id,
                         "error": "unavailable",
+                        "reason": raw,
                     },
                     outcome="unavailable",
                 )
@@ -3465,13 +3502,14 @@ class OrchestratorCore:
                     complete=True,
                     read_at=None,
                     checked_at=now,
-                    reason="unavailable",
+                    reason="unknown",
                 )
                 self._log_probe(
                     worker_name=worker_name,
                     reason={
                         "container_id": container.container_id,
                         "error": "unavailable",
+                        "reason": "unknown",
                     },
                     outcome="unavailable",
                 )
@@ -3506,13 +3544,14 @@ class OrchestratorCore:
     def _queue_reason(
         self, worker_name: str, container: DiscoveredContainer | None
     ) -> str:
-        """Return why a Queue Count is unknown: unavailable, unsupported, stale."""
+        """Return why a Queue Count is unknown, with its reason."""
         if container is not None and "queue" not in container.capabilities:
             return "unsupported"
         entry = self._queue_cache.get(worker_name)
-        if entry is not None and entry.reason in ("unavailable", "unsupported"):
-            assert entry.reason is not None
-            return entry.reason
+        if entry is not None and entry.reason is not None:
+            if entry.reason == "unsupported":
+                return "unsupported"
+            return _display_queue_reason(entry.reason)
         return "stale"
 
     def _require_known(self, worker_name: str) -> None:

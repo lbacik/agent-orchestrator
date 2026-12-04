@@ -35,6 +35,10 @@ class QueueReading:
 class QueueUnavailableError(Exception):
     """The Host could not read the Queue Count right now."""
 
+    def __init__(self, message: str, *, reason: str = "unknown") -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 class QueueUnsupportedError(Exception):
     """The Worker has no `queue` capability, so no Queue Count exists."""

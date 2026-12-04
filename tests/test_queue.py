@@ -161,7 +161,7 @@ def test_unavailable_unsupported_and_stale_show_as_unknown_never_zero() -> None:
 
     rows = {row.worker_name: row for row in core.worker_rows()}
     assert rows["gone"].queue_count is None
-    assert rows["gone"].queue_display == "unknown (unavailable)"
+    assert rows["gone"].queue_display == "unknown (unknown)"
     assert rows["plain"].queue_count is None
     assert rows["plain"].queue_display == "unknown (unsupported)"
     assert "0" not in rows["gone"].queue_display
