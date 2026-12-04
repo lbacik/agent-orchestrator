@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from agent_orchestrator.core import OrchestratorCore
 from agent_orchestrator.host import DiscoveredContainer, QueueItem
 from agent_orchestrator.fake_host import FakeHost
+from agent_orchestrator.operation_log import format_entry_text
 from agent_orchestrator.state_store import StateStore
 
 
@@ -378,6 +379,24 @@ def test_safety_no_stop_before_paused_no_start_before_exited() -> None:
         by_container[container.worker_name] = container.docker_state
     assert by_container["low"] == "stopped"
     assert by_container["high"] == "running"
+
+
+def test_rotation_drain_records_uncovered_demand() -> None:
+    """A rotation Drain logs the successor's and the victim's Uncovered Demand."""
+    host, core = rotation_pair()
+    core.cycle()
+    drains = [
+        entry
+        for entry in core.operation_entries()
+        if entry.action == "drain" and entry.outcome == "draining"
+    ]
+    assert len(drains) == 1
+    assert drains[0].reason.get("kind") == "rotation"
+    assert drains[0].reason.get("uncovered") == {"high": 2, "low": 0}
+    text = format_entry_text(drains[0])
+    assert "high: Uncovered Demand 2; low: Uncovered Demand 0" in text
+
+
 def test_drain_stop_carries_worker_repository() -> None:
     """RUN `stop` carries the victim Worker's own repository."""
     host, core = rotation_pair()

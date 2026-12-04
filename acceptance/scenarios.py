@@ -129,6 +129,7 @@ def _rotation_steps(*, recovered: bool) -> list[Step]:
         drain_reason["recovered"] = True
     else:
         drain_reason["kind"] = "rotation"
+        drain_reason["uncovered"] = {WORKER_B: 1, WORKER_A: 0}
     return [
         Step(WORKER_A, "drain", "draining", drain_reason),
         Step(WORKER_A, "docker-stop", "stopped"),

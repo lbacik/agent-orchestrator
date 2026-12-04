@@ -156,7 +156,16 @@ def rotation(root: Path, *, stop_minute: float = 12) -> ScenarioDir:
     """A passing rotation: A drained after its last task, B started."""
     s = ScenarioDir(root, "1-rotation-probe")
     s.entry("p1", WORKER_B, "probe", "counted", 1, count=1)
-    s.entry("op", WORKER_A, "drain", "draining", 2, successor=WORKER_B, kind="rotation")
+    s.entry(
+        "op",
+        WORKER_A,
+        "drain",
+        "draining",
+        2,
+        successor=WORKER_B,
+        kind="rotation",
+        uncovered={WORKER_B: 1, WORKER_A: 0},
+    )
     s.entry("op", WORKER_A, "docker-stop", "stopped", 12.5)
     s.entry("op", WORKER_B, "start", "started", 13)
     s.event(WORKER_A, "kill", stop_minute)

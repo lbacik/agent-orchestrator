@@ -1695,17 +1695,23 @@ class OrchestratorCore:
                     kind="limit",
                 )
                 used_victims.add(victim_name)
+                recovered_limit_reason: dict[str, Any] = {
+                    "successor": "",
+                    "request_id": request_id,
+                    "container_id": victim_container.container_id,
+                    "recovered": True,
+                    "kind": "limit",
+                }
+                recovered_limit_counts = uncovered.get(victim_name)
+                if recovered_limit_counts is not None:
+                    recovered_limit_reason["uncovered"] = {
+                        victim_name: len(recovered_limit_counts)
+                    }
                 self._log_rotation(
                     operation_id=operation_id,
                     worker_name=victim_name,
                     action="drain",
-                    reason={
-                        "successor": "",
-                        "request_id": request_id,
-                        "container_id": victim_container.container_id,
-                        "recovered": True,
-                        "kind": "limit",
-                    },
+                    reason=recovered_limit_reason,
                     outcome="draining",
                 )
                 continue
@@ -1746,17 +1752,28 @@ class OrchestratorCore:
             )
             used_successors.add(best)
             used_victims.add(victim_name)
+            recovered_reason: dict[str, Any] = {
+                "successor": best,
+                "request_id": request_id,
+                "container_id": victim_container.container_id,
+                "recovered": True,
+                "kind": recovered_kind,
+            }
+            recovered_successor_counts = uncovered.get(best)
+            recovered_victim_counts = uncovered.get(victim_name)
+            if (
+                recovered_successor_counts is not None
+                and recovered_victim_counts is not None
+            ):
+                recovered_reason["uncovered"] = {
+                    best: len(recovered_successor_counts),
+                    victim_name: len(recovered_victim_counts),
+                }
             self._log_rotation(
                 operation_id=operation_id,
                 worker_name=victim_name,
                 action="drain",
-                reason={
-                    "successor": best,
-                    "request_id": request_id,
-                    "container_id": victim_container.container_id,
-                    "recovered": True,
-                    "kind": recovered_kind,
-                },
+                reason=recovered_reason,
                 outcome="draining",
             )
 
@@ -3009,16 +3026,23 @@ class OrchestratorCore:
                 orch = self._orch_drain_command(victim_status)
                 if orch is not None and orch[0] == request_id:
                     started_at = orch[1]
+            drain_reason: dict[str, Any] = {
+                "successor": successor,
+                "request_id": request_id,
+                "container_id": victim_container.container_id,
+                "kind": drain_kind,
+            }
+            victim_counts = uncovered.get(victim_name)
+            if need is not None and victim_counts is not None:
+                drain_reason["uncovered"] = {
+                    successor: len(need),
+                    victim_name: len(victim_counts),
+                }
             self._log_rotation(
                 operation_id=operation_id,
                 worker_name=victim_name,
                 action="drain",
-                reason={
-                    "successor": successor,
-                    "request_id": request_id,
-                    "container_id": victim_container.container_id,
-                    "kind": drain_kind,
-                },
+                reason=drain_reason,
                 outcome="draining",
             )
             self._drains[successor] = _Drain(
@@ -3078,6 +3102,11 @@ class OrchestratorCore:
         used_successors = {
             drain.successor for drain in self._drains.values() if drain.kind != "limit"
         }
+        limit_uncovered: dict[str, set[tuple[str, int]] | None]
+        try:
+            _, _, limit_uncovered = self._ranking_snapshot(now)
+        except Exception:
+            limit_uncovered = {}
         candidates: list[tuple[int, int, str, DiscoveredContainer]] = []
         for worker_name, matches in grouped.items():
             if len(matches) != 1:
@@ -3130,16 +3159,22 @@ class OrchestratorCore:
                 orch = self._orch_drain_command(victim_status)
                 if orch is not None and orch[0] == request_id:
                     started_at = orch[1]
+            limit_counts = limit_uncovered.get(victim_name)
+            limit_reason: dict[str, Any] = {
+                "successor": "",
+                "request_id": request_id,
+                "container_id": victim_container.container_id,
+                "kind": "limit",
+            }
+            if limit_counts is not None:
+                limit_reason["uncovered"] = {victim_name: len(limit_counts)}
+            else:
+                limit_reason["uncovered"] = {victim_name: None}
             self._log_rotation(
                 operation_id=operation_id,
                 worker_name=victim_name,
                 action="drain",
-                reason={
-                    "successor": "",
-                    "request_id": request_id,
-                    "container_id": victim_container.container_id,
-                    "kind": "limit",
-                },
+                reason=limit_reason,
                 outcome="draining",
             )
             self._drains[victim_name] = _Drain(

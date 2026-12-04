@@ -80,6 +80,31 @@ def _format_bool(value: object) -> str:
     return str(value)
 
 
+def _format_uncovered_detail(
+    reason: dict[str, Any], successor: str, worker: str
+) -> str | None:
+    """Render Uncovered Demand counts from structured fields, if present."""
+    uncovered = reason.get("uncovered")
+    if not isinstance(uncovered, dict) or not uncovered:
+        return None
+    ordered: list[str] = []
+    if isinstance(successor, str) and successor and successor in uncovered:
+        ordered.append(successor)
+    if worker not in ordered and worker in uncovered:
+        ordered.append(worker)
+    for key in uncovered:
+        if key not in ordered:
+            ordered.append(key)
+    parts: list[str] = []
+    for name in ordered:
+        value = uncovered[name]
+        if value is None:
+            parts.append(f"{name}: Uncovered Demand unknown")
+        else:
+            parts.append(f"{name}: Uncovered Demand {value}")
+    return "; ".join(parts)
+
+
 def format_entry_text(entry: OperationEntry) -> str:
     """Render human-readable text from the entry's structured fields."""
     when = entry.recorded_at.isoformat()
@@ -218,40 +243,37 @@ def format_entry_text(entry: OperationEntry) -> str:
             request_id = reason.get("request_id", "?")
             cause = reason.get("cause")
             kind = reason.get("kind", "rotation")
+            successor_text = successor if isinstance(successor, str) else "?"
+            detail = _format_uncovered_detail(reason, successor_text, worker)
             if kind == "limit":
-                if cause is not None:
-                    return (
-                        f"{when} run drained Worker {worker}"
-                        f" to meet Running limit (request {request_id})"
-                        f" cancelled ({cause}) ({entry.outcome})"
-                    )
-                return (
+                base = (
                     f"{when} run drained Worker {worker}"
                     f" to meet Running limit (request {request_id})"
-                    f" ({entry.outcome})"
                 )
-            if kind == "preemption":
+                if detail is not None:
+                    base = f"{base}: {detail}"
                 if cause is not None:
-                    return (
-                        f"{when} run preempted Worker {worker}"
-                        f" for {successor} (request {request_id})"
-                        f" cancelled ({cause}) ({entry.outcome})"
-                    )
-                return (
+                    return f"{base} cancelled ({cause}) ({entry.outcome})"
+                return f"{base} ({entry.outcome})"
+            if kind == "preemption":
+                base = (
                     f"{when} run preempted Worker {worker}"
                     f" for {successor} (request {request_id})"
-                    f" ({entry.outcome})"
                 )
-            if cause is not None:
-                return (
-                    f"{when} run drained Worker {worker}"
-                    f" for {successor} (rotation, request {request_id})"
-                    f" cancelled ({cause}) ({entry.outcome})"
-                )
-            return (
+                if detail is not None:
+                    base = f"{base}: {detail}"
+                if cause is not None:
+                    return f"{base} cancelled ({cause}) ({entry.outcome})"
+                return f"{base} ({entry.outcome})"
+            base = (
                 f"{when} run drained Worker {worker}"
-                f" for {successor} (rotation, request {request_id}) ({entry.outcome})"
+                f" for {successor} (rotation, request {request_id})"
             )
+            if detail is not None:
+                base = f"{base}: {detail}"
+            if cause is not None:
+                return f"{base} cancelled ({cause}) ({entry.outcome})"
+            return f"{base} ({entry.outcome})"
         if entry.action == "docker-stop":
             container_id = reason.get("container_id", "?")
             return (

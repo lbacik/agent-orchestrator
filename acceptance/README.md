@@ -316,10 +316,6 @@ contract reads and the tracker events, plus `fixtures.json`,
 
 ## Known limits
 
-- The Operation log's Drain entries don't carry each Worker's Uncovered
-  Demand, so scenario 1's reason ("B: Uncovered Demand 1; A: Uncovered
-  Demand 0") is judged from the Probe of B counting 1 and the `rotation`
-  kind of A's Drain (a rotation victim has zero Uncovered Demand).
 - RUN sends `resume` to a successor only when RUN itself closed its
   Intake, so scenario 1 doesn't require a `resume` of B on fresh volumes.
 - The successor-after-`die` check pairs predecessor and successor through
