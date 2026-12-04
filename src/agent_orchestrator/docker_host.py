@@ -77,33 +77,105 @@ def _parse_time(value: str) -> datetime:
     return parsed
 
 
+@dataclass(frozen=True)
+class ProducerError:
+    """One producer ``ok:false`` error read from its envelope."""
+
+    code: str
+    message: str
+    details: dict[str, object]
+
+
+@dataclass(frozen=True)
+class ProducerErrorOutcome:
+    """The domain outcome for one contract error code at each call site."""
+
+    host: str
+    queue: str
+
+
+_PRODUCER_ERROR_OUTCOMES: dict[str, ProducerErrorOutcome] = {
+    "rejected": ProducerErrorOutcome(host="rejected", queue="unavailable"),
+    "repository_mismatch": ProducerErrorOutcome(
+        host="rejected", queue="unavailable"
+    ),
+    "payload_mismatch": ProducerErrorOutcome(
+        host="rejected", queue="unavailable"
+    ),
+    "invalid_argument": ProducerErrorOutcome(
+        host="rejected", queue="unavailable"
+    ),
+    "usage": ProducerErrorOutcome(host="rejected", queue="unavailable"),
+    "unsupported": ProducerErrorOutcome(
+        host="incompatible", queue="unsupported"
+    ),
+    "contract_mismatch": ProducerErrorOutcome(
+        host="incompatible", queue="unavailable"
+    ),
+    "not_found": ProducerErrorOutcome(host="rejected", queue="unavailable"),
+    "agent_unreachable": ProducerErrorOutcome(
+        host="unavailable", queue="unavailable"
+    ),
+    "internal": ProducerErrorOutcome(host="unavailable", queue="unavailable"),
+    "unavailable": ProducerErrorOutcome(
+        host="unavailable", queue="unavailable"
+    ),
+}
+"""Contract 1.3 producer error codes with one outcome per call site.
+
+``host`` is the HostError outcome for status reads, Offline Reads and
+mutations; ``queue`` is the ``queue list`` outcome (``unsupported`` raises
+QueueUnsupportedError, ``unavailable`` raises QueueUnavailableError).
+"""
+
+
+def _producer_error_from_envelope(
+    envelope: dict[str, object],
+) -> ProducerError:
+    """Read a producer error (code, message, details) from its envelope."""
+    error = envelope.get("error")
+    if not isinstance(error, dict):
+        return ProducerError(code="", message="", details={})
+    raw_code = error.get("code")
+    raw_message = error.get("message")
+    raw_details = error.get("details")
+    code = raw_code if isinstance(raw_code, str) else ""
+    message = raw_message if isinstance(raw_message, str) else ""
+    details: dict[str, object] = {}
+    if isinstance(raw_details, dict):
+        for key, value in raw_details.items():
+            if isinstance(key, str):
+                details[key] = value
+    return ProducerError(code=code, message=message, details=details)
+
+
+def _host_outcome_for_code(code: str) -> str:
+    """Return the Host outcome for one producer error code."""
+    outcome = _PRODUCER_ERROR_OUTCOMES.get(code)
+    if outcome is None:
+        return "unavailable"
+    return outcome.host
+
+
+def _queue_outcome_for_code(code: str) -> str:
+    """Return the Queue outcome for one producer error code."""
+    outcome = _PRODUCER_ERROR_OUTCOMES.get(code)
+    if outcome is None:
+        return "unavailable"
+    return outcome.queue
+
+
 def _error_for_envelope(
     envelope: dict[str, object], exit_code: int
 ) -> HostError:
     """Map a producer ``ok:false`` envelope to a domain outcome."""
-    error = envelope.get("error")
-    code = ""
-    message = ""
-    if isinstance(error, dict):
-        raw_code = error.get("code")
-        raw_message = error.get("message")
-        if isinstance(raw_code, str):
-            code = raw_code
-        if isinstance(raw_message, str):
-            message = raw_message
-    detail = f"{code}: {message}" if message else code or "producer error"
-    if code in ("unsupported", "contract_mismatch"):
-        return HostError("incompatible", detail, exit_code=exit_code)
-    if code in (
-        "rejected",
-        "repository_mismatch",
-        "payload_mismatch",
-        "invalid_argument",
-        "usage",
-        "not_found",
-    ):
-        return HostError("rejected", detail, exit_code=exit_code)
-    return HostError("unavailable", detail, exit_code=exit_code)
+    error = _producer_error_from_envelope(envelope)
+    detail = (
+        f"{error.code}: {error.message}"
+        if error.message
+        else error.code or "producer error"
+    )
+    return HostError(_host_outcome_for_code(error.code), detail, exit_code=exit_code)
 
 
 def _error_for_client(exc: Exception) -> HostError:
@@ -155,12 +227,15 @@ def _queue_reading(
     except Exception as exc:
         raise QueueUnavailableError(f"queue list reply unreadable: {exc}") from exc
     if envelope.get("ok") is not True:
-        error = envelope.get("error")
-        code = error.get("code") if isinstance(error, dict) else None
-        details = error.get("details") if isinstance(error, dict) else None
-        reason = details.get("reason") if isinstance(details, dict) else None
-        detail = f"{code}: {reason}" if reason else str(code)
-        if code == "unsupported":
+        error = _producer_error_from_envelope(envelope)
+        raw_reason = error.details.get("reason")
+        reason = raw_reason if isinstance(raw_reason, str) else ""
+        detail = (
+            f"{error.code}: {reason}"
+            if reason
+            else (error.code or "producer error")
+        )
+        if _queue_outcome_for_code(error.code) == "unsupported":
             raise QueueUnsupportedError(f"queue list refused: {detail}")
         raise QueueUnavailableError(f"queue list failed: {detail}")
     doc = envelope.get("result")
