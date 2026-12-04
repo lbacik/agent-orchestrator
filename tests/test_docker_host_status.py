@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import uuid
 from collections.abc import Sequence
@@ -14,46 +13,12 @@ from agent_operator_contract import client as contract_client
 from agent_operator_contract import documents
 from agent_orchestrator.docker_host import DockerContractHost
 from agent_orchestrator.host import HostError
-
-
-def _fleet(*instances: contract_client.Instance) -> contract_client.Fleet:
-    """Build a Fleet without duplicate bookkeeping surprises."""
-    counts: dict[str, int] = {}
-    for item in instances:
-        counts[item.name] = counts.get(item.name, 0) + 1
-    duplicates = frozenset(name for name, count in counts.items() if count > 1)
-    return contract_client.Fleet(instances=tuple(instances), duplicates=duplicates)
-
-
-def _instance(
-    name: str,
-    container_id: str,
-    *,
-    state: str = "running",
-    contract: str = "1",
-) -> contract_client.Instance:
-    """Build one Fleet member for the mocked discovery."""
-    return contract_client.Instance(
-        name=name,
-        container_id=container_id,
-        backend="coding-agent",
-        contract=contract,
-        exec_user="agent",
-        state=state,
-    )
-
-
-def _exec_from_fixture(name: str) -> contract_client.ExecResult:
-    """Build an ExecResult from a contract agentctl fixture."""
-    doc = documents.load_fixture(name)
-    stdout_raw = doc["stdout"]
-    stderr_raw = doc.get("stderr", "")
-    stdout = stdout_raw.encode("utf-8") if isinstance(stdout_raw, str) else b""
-    stderr = stderr_raw.encode("utf-8") if isinstance(stderr_raw, str) else b""
-    exit_code = int(doc["exit_code"])
-    return contract_client.ExecResult(
-        exit_code=exit_code, stdout=stdout, stderr=stderr
-    )
+from tests.conftest import (
+    StubWorkerFactory,
+    exec_result_from_fixture,
+    make_instance,
+    mock_discovery,
+)
 
 
 def _host_with_instance(
@@ -61,10 +26,7 @@ def _host_with_instance(
     instance: contract_client.Instance,
 ) -> DockerContractHost:
     """Build a host whose discovery returns one instance."""
-    fleet = _fleet(instance)
-    monkeypatch.setattr(
-        contract_client, "discover", lambda docker, timeout=10.0: fleet
-    )
+    mock_discovery(monkeypatch, instance)
     return DockerContractHost(docker="docker")
 
 
@@ -73,9 +35,9 @@ def test_online_status_returns_intake_recent_pending_and_attempt(
 ) -> None:
     """A running Worker status maps Intake, pending stop and Attempt."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    expected = _exec_from_fixture("status-draining")
+    expected = exec_result_from_fixture("status-draining")
 
     def _fake_invoke(
         docker: str,
@@ -110,9 +72,9 @@ def test_online_status_idle_has_no_pending_or_attempt(
 ) -> None:
     """An idle Worker has open Intake and no active Attempt."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    expected = _exec_from_fixture("status-idle")
+    expected = exec_result_from_fixture("status-idle")
     monkeypatch.setattr(
         contract_client,
         "invoke",
@@ -133,9 +95,9 @@ def test_offline_status_for_stopped_worker(
 ) -> None:
     """A stopped Worker status is read offline from its volume."""
     host = _host_with_instance(
-        monkeypatch, _instance("beta", "cid-beta", state="exited")
+        monkeypatch, make_instance("beta", "cid-beta", state="exited")
     )
-    expected = _exec_from_fixture("offline-status-halted")
+    expected = exec_result_from_fixture("offline-status-halted")
     seen: dict[str, object] = {}
 
     def _fake_target(
@@ -170,9 +132,9 @@ def test_read_command_by_request_id_online(
 ) -> None:
     """Fetching a command returns its acknowledgement and timestamp."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    expected = _exec_from_fixture("command-found")
+    expected = exec_result_from_fixture("command-found")
     captured: list[list[str]] = []
 
     def _fake_invoke(
@@ -200,9 +162,9 @@ def test_read_command_not_found_maps_to_rejected(
 ) -> None:
     """An unknown request id is a rejection with its reason."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    expected = _exec_from_fixture("command-not-found")
+    expected = exec_result_from_fixture("command-not-found")
     monkeypatch.setattr(
         contract_client,
         "invoke",
@@ -220,9 +182,9 @@ def test_offline_attempts_list_maps_finished_and_attention(
 ) -> None:
     """Offline `attempts list` keeps newest-first summaries."""
     host = _host_with_instance(
-        monkeypatch, _instance("beta", "cid-beta", state="exited")
+        monkeypatch, make_instance("beta", "cid-beta", state="exited")
     )
-    listed = _exec_from_fixture("attempts-list")
+    listed = exec_result_from_fixture("attempts-list")
     monkeypatch.setattr(
         contract_client,
         "inspect_offline_target",
@@ -248,9 +210,9 @@ def test_request_stop_sends_orch_id_and_expect_repo(
 ) -> None:
     """`stop` carries the given `orch-` id and `--expect-repo`."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    identity = _exec_from_fixture("identity")
+    identity = exec_result_from_fixture("identity")
     monkeypatch.setattr(
         contract_client,
         "invoke",
@@ -270,8 +232,8 @@ def test_request_stop_sends_orch_id_and_expect_repo(
     ) -> tuple[contract_client.ExecResult, dict[str, object]]:
         captured["argv"] = list(argv)
         captured["request_id"] = request_id
-        envelope = contract_client.interpret(_exec_from_fixture("stop-accepted"))
-        return (_exec_from_fixture("stop-accepted"), envelope)
+        envelope = contract_client.interpret(exec_result_from_fixture("stop-accepted"))
+        return (exec_result_from_fixture("stop-accepted"), envelope)
 
     monkeypatch.setattr(contract_client, "invoke_mutation_with_retry", _fake_retry)
 
@@ -291,15 +253,12 @@ def test_ambiguous_stop_is_retried_with_same_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An ambiguous `stop` resends the same id instead of resubmitting."""
-    instance = _instance("alpha", "cid-alpha", state="running")
-    fleet = _fleet(instance)
-    monkeypatch.setattr(
-        contract_client, "discover", lambda docker, timeout=10.0: fleet
-    )
+    instance = make_instance("alpha", "cid-alpha", state="running")
+    mock_discovery(monkeypatch, instance)
     host = DockerContractHost(docker="docker")
-    identity = _exec_from_fixture("identity")
+    identity = exec_result_from_fixture("identity")
     ambiguous = documents.load_fixture("agent-unreachable")
-    accepted = _exec_from_fixture("stop-accepted")
+    accepted = exec_result_from_fixture("stop-accepted")
     calls: list[list[str]] = []
 
     def _fake_invoke(
@@ -340,9 +299,9 @@ def test_request_resume_sends_orch_id_and_expect_repo(
 ) -> None:
     """`resume` carries the given `orch-` id and `--expect-repo`."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    identity = _exec_from_fixture("identity")
+    identity = exec_result_from_fixture("identity")
     monkeypatch.setattr(
         contract_client,
         "invoke",
@@ -361,8 +320,8 @@ def test_request_resume_sends_orch_id_and_expect_repo(
         sleep: object = None,
     ) -> tuple[contract_client.ExecResult, dict[str, object]]:
         captured["argv"] = list(argv)
-        envelope = contract_client.interpret(_exec_from_fixture("resume-accepted"))
-        return (_exec_from_fixture("resume-accepted"), envelope)
+        envelope = contract_client.interpret(exec_result_from_fixture("resume-accepted"))
+        return (exec_result_from_fixture("resume-accepted"), envelope)
 
     monkeypatch.setattr(contract_client, "invoke_mutation_with_retry", _fake_retry)
 
@@ -382,10 +341,10 @@ def test_rejected_stop_maps_to_rejected_with_reason(
 ) -> None:
     """A producer rejection keeps its reason under `rejected`."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    identity = _exec_from_fixture("identity")
-    rejected = _exec_from_fixture("rejected")
+    identity = exec_result_from_fixture("identity")
+    rejected = exec_result_from_fixture("rejected")
     monkeypatch.setattr(
         contract_client,
         "invoke",
@@ -418,10 +377,10 @@ def test_unsupported_stop_maps_to_incompatible(
 ) -> None:
     """An unsupported operation is `incompatible`, never a retry."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    identity = _exec_from_fixture("identity")
-    unsupported = _exec_from_fixture("unsupported")
+    identity = exec_result_from_fixture("identity")
+    unsupported = exec_result_from_fixture("unsupported")
     monkeypatch.setattr(
         contract_client,
         "invoke",
@@ -454,9 +413,9 @@ def test_unreadable_status_maps_to_unavailable(
 ) -> None:
     """Malformed producer output is `unavailable` with its reason."""
     host = _host_with_instance(
-        monkeypatch, _instance("alpha", "cid-alpha", state="running")
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
     )
-    broken = _exec_from_fixture("malformed-non-json")
+    broken = exec_result_from_fixture("malformed-non-json")
     monkeypatch.setattr(
         contract_client,
         "invoke",
@@ -573,7 +532,7 @@ def test_offline_attempts_marks_unfinished_and_retained(
 ) -> None:
     """Unfinished Attempts stay unfinished; attention is kept."""
     host = _host_with_instance(
-        monkeypatch, _instance("beta", "cid-beta", state="exited")
+        monkeypatch, make_instance("beta", "cid-beta", state="exited")
     )
     listed = contract_client.ExecResult(
         exit_code=0,
@@ -627,7 +586,7 @@ def test_offline_attempts_follows_next_cursor(
 ) -> None:
     """Paged `attempts list` output is concatenated newest-first."""
     host = _host_with_instance(
-        monkeypatch, _instance("beta", "cid-beta", state="exited")
+        monkeypatch, make_instance("beta", "cid-beta", state="exited")
     )
     first = contract_client.ExecResult(
         exit_code=0,
@@ -709,177 +668,63 @@ def test_offline_attempts_follows_next_cursor(
     assert seen_argv[1] == ["attempts", "list", "--before", "cursor-1"]
 
 
-def _require_docker_image() -> str:
-    """Return the stub-producer image, skipping without Docker."""
-    import shutil
-
-    if shutil.which("docker") is None:
-        pytest.skip("no docker executable available")
-    probe = subprocess.run(
-        ["docker", "info"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=10,
-    )
-    if probe.returncode != 0:
-        pytest.skip("no Docker daemon available")
-    image = os.environ.get("STUB_PRODUCER_IMAGE", "stub-producer:ci")
-    inspect_image = subprocess.run(
-        ["docker", "image", "inspect", image],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=10,
-    )
-    if inspect_image.returncode != 0:
-        pytest.skip(f"stub-producer image {image!r} not built")
-    return image
-
-
-def _make_stub_container(image: str, worker_name: str) -> tuple[str, str, str]:
-    """Start a labelled stub-producer container with a volume; return ids."""
-    volume = f"orch-test-{uuid.uuid4().hex[:10]}-data"
-    container = f"orch-test-{uuid.uuid4().hex[:10]}"
-    subprocess.run(
-        ["docker", "volume", "create", volume],
-        check=False,
-        capture_output=True,
-        timeout=10,
-    )
-    run = subprocess.run(
-        [
-            "docker",
-            "run",
-            "-d",
-            "--name",
-            container,
-            "--volume",
-            f"{volume}:/data",
-            "--env",
-            "CONTRACT_REPOSITORY=example-owner/example-repo",
-            "--env",
-            "CONTRACT_CAPABILITIES=",
-            "--label",
-            "io.github.lbacik.agent-operator.contract=1",
-            "--label",
-            f"io.github.lbacik.agent-operator.instance={worker_name}",
-            "--label",
-            "io.github.lbacik.agent-operator.backend=coding-agent",
-            "--label",
-            "io.github.lbacik.agent-operator.exec-user=agent",
-            image,
-            "sleep",
-            "infinity",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert run.returncode == 0, run.stderr
-    # The Offline Read runs without the environment, so the repository
-    # and capabilities live on the volume like the harness writes them.
-    config = json.dumps(
-        {"repository": "example-owner/example-repo", "capabilities": []}
-    )
-    script = (
-        "import os\n"
-        "path='/data/agent-operator-contract.config.json'\n"
-        "tmp=path+'.tmp'\n"
-        f"open(tmp,'w').write({config!r})\n"
-        "os.replace(tmp,path)\n"
-    )
-    written = subprocess.run(
-        ["docker", "exec", "-i", "--user", "agent", container, "python3", "-"],
-        input=script,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert written.returncode == 0, written.stderr
-    inspected = subprocess.run(
-        ["docker", "inspect", "--format", "{{.Id}}", container],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    container_id = inspected.stdout.strip()
-    return (container, container_id, volume)
-
-
-def _remove_stub_container(container: str, volume: str) -> None:
-    """Remove one stub container and its volume, ignoring failures."""
-    subprocess.run(
-        ["docker", "rm", "--force", container],
-        capture_output=True,
-        timeout=15,
-    )
-    subprocess.run(
-        ["docker", "volume", "rm", volume], capture_output=True, timeout=15
-    )
-
-
 @pytest.mark.docker
-def test_docker_online_status_against_stub_producers() -> None:
+def test_docker_online_status_against_stub_producers(
+    stub_image: str, stub_worker: StubWorkerFactory
+) -> None:
     """Online `status` over stub producers reports domain values."""
-    image = _require_docker_image()
-    worker_name = f"orch-status-{uuid.uuid4().hex[:8]}"
-    container, container_id, volume = _make_stub_container(image, worker_name)
-    try:
-        host = DockerContractHost(docker="docker")
-        rows = host.discover()
-        assert worker_name in [row.worker_name for row in rows]
-        status = host.read_status(container_id)
-        assert status.intake in ("open", "closed")
-        assert status.instance_state != ""
-        for command in status.recent_commands:
-            assert command.request_id != ""
-            assert command.created_at.tzinfo is not None
-    finally:
-        _remove_stub_container(container, volume)
+    worker = stub_worker(
+        stub_image, worker_name=f"orch-status-{uuid.uuid4().hex[:8]}"
+    )
+    host = DockerContractHost(docker="docker")
+    rows = host.discover()
+    assert worker.worker_name in [row.worker_name for row in rows]
+    status = host.read_status(worker.container_id)
+    assert status.intake in ("open", "closed")
+    assert status.instance_state != ""
+    for command in status.recent_commands:
+        assert command.request_id != ""
+        assert command.created_at.tzinfo is not None
 
 
 @pytest.mark.docker
-def test_docker_stop_resume_with_orch_id_against_stub_producers() -> None:
+def test_docker_stop_resume_with_orch_id_against_stub_producers(
+    stub_image: str, stub_worker: StubWorkerFactory
+) -> None:
     """`stop`/`resume` send the `orch-` id with `--expect-repo`."""
-    image = _require_docker_image()
-    worker_name = f"orch-mut-{uuid.uuid4().hex[:8]}"
-    container, container_id, volume = _make_stub_container(image, worker_name)
-    try:
-        host = DockerContractHost(docker="docker")
-        request_id = f"orch-{uuid.uuid4().hex[:12]}"
-        host.request_stop(container_id, request_id, "example-owner/example-repo")
-        status = host.read_status(container_id)
-        assert status.intake == "closed"
-        assert status.pending_stop == request_id or any(
-            command.request_id == request_id for command in status.recent_commands
-        )
-        fetched = host.read_command(container_id, request_id)
-        assert fetched.request_id == request_id
-        assert fetched.kind == "stop"
-        resume_id = f"orch-{uuid.uuid4().hex[:12]}"
-        host.request_resume(container_id, resume_id, "example-owner/example-repo")
-        reopened = host.read_status(container_id)
-        assert reopened.intake == "open"
-    finally:
-        _remove_stub_container(container, volume)
+    worker = stub_worker(stub_image, worker_name=f"orch-mut-{uuid.uuid4().hex[:8]}")
+    host = DockerContractHost(docker="docker")
+    request_id = f"orch-{uuid.uuid4().hex[:12]}"
+    host.request_stop(worker.container_id, request_id, "example-owner/example-repo")
+    status = host.read_status(worker.container_id)
+    assert status.intake == "closed"
+    assert status.pending_stop == request_id or any(
+        command.request_id == request_id for command in status.recent_commands
+    )
+    fetched = host.read_command(worker.container_id, request_id)
+    assert fetched.request_id == request_id
+    assert fetched.kind == "stop"
+    resume_id = f"orch-{uuid.uuid4().hex[:12]}"
+    host.request_resume(worker.container_id, resume_id, "example-owner/example-repo")
+    reopened = host.read_status(worker.container_id)
+    assert reopened.intake == "open"
 
 
 @pytest.mark.docker
-def test_docker_offline_reads_against_stub_producers() -> None:
+def test_docker_offline_reads_against_stub_producers(
+    stub_image: str, stub_worker: StubWorkerFactory
+) -> None:
     """Offline Reads serve `status` and `attempts list` for a stopped Worker."""
-    image = _require_docker_image()
-    worker_name = f"orch-off-{uuid.uuid4().hex[:8]}"
-    container, container_id, volume = _make_stub_container(image, worker_name)
-    try:
-        host = DockerContractHost(docker="docker")
-        host.stop(container_id)
-        rows = {row.container_id: row for row in host.discover()}
-        assert rows[container_id].docker_state == "stopped"
-        status = host.read_status(container_id)
-        assert status.instance_state == "stopped"
-        attempts: Sequence[object] = host.read_attempts_offline(container_id)
-        assert isinstance(attempts, tuple)
-        host.start(container_id)
-        rows = {row.container_id: row for row in host.discover()}
-        assert rows[container_id].docker_state == "running"
-    finally:
-        _remove_stub_container(container, volume)
+    worker = stub_worker(stub_image, worker_name=f"orch-off-{uuid.uuid4().hex[:8]}")
+    container_id = worker.container_id
+    host = DockerContractHost(docker="docker")
+    host.stop(container_id)
+    rows = {row.container_id: row for row in host.discover()}
+    assert rows[container_id].docker_state == "stopped"
+    status = host.read_status(container_id)
+    assert status.instance_state == "stopped"
+    attempts: Sequence[object] = host.read_attempts_offline(container_id)
+    assert isinstance(attempts, tuple)
+    host.start(container_id)
+    rows = {row.container_id: row for row in host.discover()}
+    assert rows[container_id].docker_state == "running"

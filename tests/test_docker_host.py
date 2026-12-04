@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from collections.abc import Sequence
 
@@ -12,42 +11,17 @@ import pytest
 from agent_operator_contract import client as contract_client
 from agent_orchestrator.docker_host import DockerContractHost
 from agent_orchestrator.host import DiscoveredContainer, DockerUnreadableError
-
-
-def _fleet(*instances: contract_client.Instance) -> contract_client.Fleet:
-    counts: dict[str, int] = {}
-    for item in instances:
-        counts[item.name] = counts.get(item.name, 0) + 1
-    duplicates = frozenset(name for name, count in counts.items() if count > 1)
-    return contract_client.Fleet(instances=tuple(instances), duplicates=duplicates)
-
-
-def _instance(
-    name: str,
-    container_id: str,
-    *,
-    backend: str = "coding-agent",
-    contract: str = "1",
-    state: str = "running",
-) -> contract_client.Instance:
-    return contract_client.Instance(
-        name=name,
-        container_id=container_id,
-        backend=backend,
-        contract=contract,
-        exec_user="agent",
-        state=state,
-    )
+from tests.conftest import make_instance, mock_discovery, require_stub_image
 
 
 def test_discover_maps_running_and_stopped_workers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fleet = _fleet(
-        _instance("alpha", "cid-alpha", backend="coding-agent", state="running"),
-        _instance("beta", "cid-beta", backend="simple-coding-agent", state="exited"),
+    mock_discovery(
+        monkeypatch,
+        make_instance("alpha", "cid-alpha", backend="coding-agent", state="running"),
+        make_instance("beta", "cid-beta", backend="simple-coding-agent", state="exited"),
     )
-    monkeypatch.setattr(contract_client, "discover", lambda docker, timeout=10.0: fleet)
     host = DockerContractHost(docker="docker")
 
     typed: Sequence[DiscoveredContainer] = host.discover()
@@ -62,11 +36,11 @@ def test_discover_maps_running_and_stopped_workers(
 def test_discover_excludes_unsupported_contract_major(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fleet = _fleet(
-        _instance("good", "cid-good", contract="1", state="running"),
-        _instance("future", "cid-future", contract="2", state="running"),
+    mock_discovery(
+        monkeypatch,
+        make_instance("good", "cid-good", contract="1", state="running"),
+        make_instance("future", "cid-future", contract="2", state="running"),
     )
-    monkeypatch.setattr(contract_client, "discover", lambda docker, timeout=10.0: fleet)
     host = DockerContractHost(docker="docker")
 
     rows = host.discover()
@@ -79,11 +53,11 @@ def test_discover_excludes_unsupported_contract_major(
 def test_discover_reports_both_containers_sharing_a_worker_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fleet = _fleet(
-        _instance("dup", "cid-one", state="running"),
-        _instance("dup", "cid-two", state="exited"),
+    mock_discovery(
+        monkeypatch,
+        make_instance("dup", "cid-one", state="running"),
+        make_instance("dup", "cid-two", state="exited"),
     )
-    monkeypatch.setattr(contract_client, "discover", lambda docker, timeout=10.0: fleet)
     host = DockerContractHost(docker="docker")
 
     rows = host.discover()
@@ -247,27 +221,7 @@ def test_docker_discovery_against_stub_producers() -> None:
 
     Skipped where no Docker daemon is available (no Docker in the Worker).
     """
-    import shutil
-
-    if shutil.which("docker") is None:
-        pytest.skip("no docker executable available")
-    probe = subprocess.run(
-        ["docker", "info"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=10,
-    )
-    if probe.returncode != 0:
-        pytest.skip("no Docker daemon available")
-    image = os.environ.get("STUB_PRODUCER_IMAGE", "stub-producer:ci")
-    inspect_image = subprocess.run(
-        ["docker", "image", "inspect", image],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=10,
-    )
-    if inspect_image.returncode != 0:
-        pytest.skip(f"stub-producer image {image!r} not built")
+    require_stub_image()
     host = DockerContractHost(docker="docker")
     rows = host.discover()
     assert isinstance(rows, list)

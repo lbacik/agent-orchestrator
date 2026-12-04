@@ -21,30 +21,14 @@ from agent_orchestrator.host import (
     QueueUnavailableError,
     QueueUnsupportedError,
 )
+from tests.conftest import (
+    StubWorkerFactory,
+    exec_result_from_fixture,
+    make_instance,
+    mock_discovery,
+)
 
 REPO = "example-owner/example-repo"
-
-
-def _instance(container_id: str, *, state: str) -> contract_client.Instance:
-    """Build one discovered Worker for the mocked discovery."""
-    return contract_client.Instance(
-        name="alpha",
-        container_id=container_id,
-        backend="coding-agent",
-        contract="1",
-        exec_user="agent",
-        state=state,
-    )
-
-
-def _with_fleet(
-    monkeypatch: pytest.MonkeyPatch, instance: contract_client.Instance
-) -> None:
-    """Make discovery return exactly one instance."""
-    fleet = contract_client.Fleet(instances=(instance,), duplicates=frozenset())
-    monkeypatch.setattr(
-        contract_client, "discover", lambda docker, timeout=10.0: fleet
-    )
 
 
 def _identity(capabilities: list[str], *, mode: str = "online") -> contract_client.ExecResult:
@@ -67,23 +51,13 @@ def _identity(capabilities: list[str], *, mode: str = "online") -> contract_clie
     )
 
 
-def _fixture(name: str) -> contract_client.ExecResult:
-    """Build an ExecResult from a contract agentctl fixture."""
-    doc = documents.load_fixture(name)
-    return contract_client.ExecResult(
-        exit_code=int(doc["exit_code"]),
-        stdout=str(doc["stdout"]).encode(),
-        stderr=b"",
-    )
-
-
 def _online(
     monkeypatch: pytest.MonkeyPatch,
     capabilities: list[str],
     queue_reply: contract_client.ExecResult,
 ) -> list[list[str]]:
     """Serve `identity` and `queue list` online; return the argv sent."""
-    _with_fleet(monkeypatch, _instance("cid-alpha", state="running"))
+    mock_discovery(monkeypatch, make_instance("alpha", "cid-alpha", state="running"))
     sent: list[list[str]] = []
 
     def _fake_invoke(
@@ -110,7 +84,7 @@ def test_queue_list_on_running_worker_returns_items_and_complete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A running Worker's eligible items come back by `repository#number`."""
-    sent = _online(monkeypatch, ["queue"], _fixture("queue-list"))
+    sent = _online(monkeypatch, ["queue"], exec_result_from_fixture("queue-list"))
     host = DockerContractHost(docker="docker")
 
     reading = host.read_queue("cid-alpha")
@@ -124,7 +98,7 @@ def test_queue_list_incomplete_read_is_not_complete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A tracker read cut short is a lower bound, never a whole count."""
-    _online(monkeypatch, ["queue"], _fixture("queue-list-incomplete"))
+    _online(monkeypatch, ["queue"], exec_result_from_fixture("queue-list-incomplete"))
     host = DockerContractHost(docker="docker")
 
     reading = host.read_queue("cid-alpha")
@@ -137,7 +111,7 @@ def test_queue_list_with_fewer_items_than_count_is_not_complete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A list capped below `count` makes the items a lower bound."""
-    _online(monkeypatch, ["queue"], _fixture("queue-list-truncated"))
+    _online(monkeypatch, ["queue"], exec_result_from_fixture("queue-list-truncated"))
     host = DockerContractHost(docker="docker")
 
     reading = host.read_queue("cid-alpha")
@@ -150,7 +124,7 @@ def test_worker_without_queue_capability_is_unsupported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No `queue` capability: unsupported, and `queue list` is never sent."""
-    sent = _online(monkeypatch, ["stop-after"], _fixture("queue-list"))
+    sent = _online(monkeypatch, ["stop-after"], exec_result_from_fixture("queue-list"))
     host = DockerContractHost(docker="docker")
 
     with pytest.raises(QueueUnsupportedError):
@@ -163,7 +137,7 @@ def test_producer_unsupported_reply_is_unsupported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A producer refusing `queue list` as unsupported maps to unsupported."""
-    _online(monkeypatch, ["queue"], _fixture("queue-list-unsupported"))
+    _online(monkeypatch, ["queue"], exec_result_from_fixture("queue-list-unsupported"))
     host = DockerContractHost(docker="docker")
 
     with pytest.raises(QueueUnsupportedError):
@@ -174,7 +148,7 @@ def test_unreadable_tracker_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unreadable tracker is unavailable, never a zero Queue Count."""
-    _online(monkeypatch, ["queue"], _fixture("queue-list-unavailable"))
+    _online(monkeypatch, ["queue"], exec_result_from_fixture("queue-list-unavailable"))
     host = DockerContractHost(docker="docker")
 
     with pytest.raises(QueueUnavailableError):
@@ -253,7 +227,7 @@ def test_queue_list_on_stopped_worker_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stopped Worker is read through a Probe, never online."""
-    _with_fleet(monkeypatch, _instance("cid-alpha", state="exited"))
+    mock_discovery(monkeypatch, make_instance("alpha", "cid-alpha", state="exited"))
 
     def _no_invoke(*args: object, **kwargs: object) -> contract_client.ExecResult:
         raise AssertionError("a stopped Worker must not be read online")
@@ -269,7 +243,7 @@ def test_queue_list_for_unknown_container_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Worker that left the Inventory is unavailable."""
-    _with_fleet(monkeypatch, _instance("cid-other", state="running"))
+    mock_discovery(monkeypatch, make_instance("alpha", "cid-other", state="running"))
     host = DockerContractHost(docker="docker")
 
     with pytest.raises(QueueUnavailableError):
@@ -374,7 +348,7 @@ def _stopped(
     capabilities: list[str],
 ) -> list[list[str]]:
     """A stopped Worker whose Offline Read `identity` advertises capabilities."""
-    _with_fleet(monkeypatch, _instance("cid-alpha", state="exited"))
+    mock_discovery(monkeypatch, make_instance("alpha", "cid-alpha", state="exited"))
     offline: list[list[str]] = []
 
     def _fake_offline(
@@ -500,7 +474,7 @@ def test_running_worker_is_never_probed(
 ) -> None:
     """A running Worker is read online, so its Probe is unavailable."""
     docker = _FakeDocker(tmp_path, monkeypatch)
-    _with_fleet(monkeypatch, _instance("cid-alpha", state="running"))
+    mock_discovery(monkeypatch, make_instance("alpha", "cid-alpha", state="running"))
     host = DockerContractHost(docker=str(docker.path))
 
     with pytest.raises(QueueUnavailableError):
@@ -588,143 +562,48 @@ def test_polling_an_unknown_probe_is_unavailable() -> None:
 # --- Live Docker against contract 1.3 stub producers ----------------------
 
 
-def _require_stub_image() -> str:
-    """Return the 1.3 stub-producer image, skipping without Docker."""
-    import shutil
-    import subprocess
-
-    if shutil.which("docker") is None:
-        pytest.skip("no docker executable available")
-    info = subprocess.run(
-        ["docker", "info"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10
-    )
-    if info.returncode != 0:
-        pytest.skip("no Docker daemon available")
-    image = os.environ.get("STUB_PRODUCER_IMAGE", "stub-producer:ci")
-    found = subprocess.run(
-        ["docker", "image", "inspect", image],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=10,
-    )
-    if found.returncode != 0:
-        pytest.skip(f"stub-producer image {image!r} not built")
-    return image
-
-
-class _StubWorker:
-    """A labelled stub-producer container with a state volume and fake issues."""
-
-    def __init__(self, image: str, capabilities: list[str], eligible: list[int]) -> None:
-        import subprocess
-
-        suffix = uuid.uuid4().hex[:10]
-        self.name = f"orch-queue-{suffix}"
-        self.volume = f"orch-queue-{suffix}-data"
-        subprocess.run(
-            ["docker", "volume", "create", self.volume],
-            check=True,
-            capture_output=True,
-            timeout=10,
-        )
-        run = subprocess.run(
-            [
-                "docker", "run", "-d",
-                "--name", self.name,
-                "--volume", f"{self.volume}:/data",
-                "--env", f"CONTRACT_REPOSITORY={REPO}",
-                "--env", f"CONTRACT_CAPABILITIES={','.join(capabilities)}",
-                "--label", "io.github.lbacik.agent-operator.contract=1",
-                "--label", f"io.github.lbacik.agent-operator.instance={self.name}",
-                "--label", "io.github.lbacik.agent-operator.backend=stub",
-                "--label", "io.github.lbacik.agent-operator.exec-user=agent",
-                image,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert run.returncode == 0, run.stderr
-        self.container_id = run.stdout.strip()
-        # The Offline Read has no environment, so the configuration also
-        # lives on the volume. Intake stays closed so no Claim takes an issue.
-        config = {"repository": REPO, "capabilities": capabilities}
-        state = {
-            "intake": "closed",
-            "issues": {str(n): {"eligible": True, "title": f"#{n}"} for n in eligible},
-        }
-        script = (
-            "import json, os\n"
-            "def put(name, doc):\n"
-            "    path = '/data/' + name\n"
-            "    open(path + '.tmp', 'w').write(json.dumps(doc))\n"
-            "    os.replace(path + '.tmp', path)\n"
-            f"put('agent-operator-contract.config.json', {config!r})\n"
-            f"put('agent-operator-contract.json', {state!r})\n"
-        )
-        written = subprocess.run(
-            ["docker", "exec", "-i", "--user", "agent", self.name, "python3", "-"],
-            input=script,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert written.returncode == 0, written.stderr
-
-    def stop(self) -> None:
-        import subprocess
-
-        # The stub's `sleep` ignores SIGTERM; skip Docker's grace period.
-        subprocess.run(
-            ["docker", "stop", "--time", "0", self.name],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
-
-    def remove(self) -> None:
-        import subprocess
-
-        subprocess.run(["docker", "rm", "--force", self.name], capture_output=True, timeout=30)
-        subprocess.run(["docker", "volume", "rm", self.volume], capture_output=True, timeout=30)
-
-
 @pytest.mark.docker
-def test_docker_queue_list_and_probe_against_stub_producers() -> None:
+def test_docker_queue_list_and_probe_against_stub_producers(
+    stub_image: str, stub_worker: StubWorkerFactory
+) -> None:
     """`queue list` online and a Probe once stopped read the same Queue Count."""
-    worker = _StubWorker(_require_stub_image(), ["queue"], eligible=[7, 9])
-    try:
-        host = DockerContractHost(docker="docker")
+    worker = stub_worker(
+        stub_image,
+        capabilities=["queue"],
+        eligible=[7, 9],
+        backend="stub",
+        command=(),
+    )
+    host = DockerContractHost(docker="docker")
 
-        online = host.read_queue(worker.container_id)
-        assert _keys(online) == [f"{REPO}#7", f"{REPO}#9"]
-        assert online.complete is True
+    online = host.read_queue(worker.container_id)
+    assert _keys(online) == [f"{REPO}#7", f"{REPO}#9"]
+    assert online.complete is True
 
-        worker.stop()
-        probed = _poll_until_done(
-            host, host.start_probe(worker.container_id), deadline=60.0
-        )
-        assert _keys(probed) == _keys(online)
-        assert probed.complete is True
-        # The Probe never started the Worker itself.
-        states = {row.container_id: row.docker_state for row in host.discover()}
-        assert states[worker.container_id] == "stopped"
-    finally:
-        worker.remove()
+    worker.stop()
+    probed = _poll_until_done(
+        host, host.start_probe(worker.container_id), deadline=60.0
+    )
+    assert _keys(probed) == _keys(online)
+    assert probed.complete is True
+    # The Probe never started the Worker itself.
+    states = {row.container_id: row.docker_state for row in host.discover()}
+    assert states[worker.container_id] == "stopped"
 
 
 @pytest.mark.docker
-def test_docker_worker_without_queue_capability_is_unsupported() -> None:
+def test_docker_worker_without_queue_capability_is_unsupported(
+    stub_image: str, stub_worker: StubWorkerFactory
+) -> None:
     """A Worker not advertising `queue` is unsupported online and stopped."""
-    worker = _StubWorker(_require_stub_image(), [], eligible=[7])
-    try:
-        host = DockerContractHost(docker="docker")
+    worker = stub_worker(
+        stub_image, capabilities=[], eligible=[7], backend="stub", command=()
+    )
+    host = DockerContractHost(docker="docker")
 
-        with pytest.raises(QueueUnsupportedError):
-            host.read_queue(worker.container_id)
+    with pytest.raises(QueueUnsupportedError):
+        host.read_queue(worker.container_id)
 
-        worker.stop()
-        with pytest.raises(QueueUnsupportedError):
-            host.start_probe(worker.container_id)
-    finally:
-        worker.remove()
+    worker.stop()
+    with pytest.raises(QueueUnsupportedError):
+        host.start_probe(worker.container_id)
