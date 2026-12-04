@@ -67,7 +67,7 @@ Judge = Callable[[Evidence], list[Violation]]
 
 @dataclass(frozen=True)
 class Scenario:
-    """One release scenario: title, fixture issues and verdict."""
+    """One release scenario: title, Workers given fixture issues, verdict."""
 
     name: str
     title: str
@@ -100,6 +100,19 @@ def _intake(evidence: Evidence, worker: str, state: str) -> list[Violation]:
     return []
 
 
+def _resumed_by_run(evidence: Evidence, worker: str) -> list[Violation]:
+    """RUN reopened the Worker's Intake with an `orch-` `resume`.
+
+    A `resume` answered `rejected` on an already open Intake counts as
+    success; the Worker then stores no command, and the log says
+    ``already_open``.
+    """
+    already_open = Step(worker, "resume", "resumed", {"already_open": True})
+    if any(already_open.matches(entry) for entry in evidence.operations):
+        return []
+    return _owner(evidence, worker, "resume", orch=True)
+
+
 def common_checks(evidence: Evidence) -> list[Violation]:
     """The invariants every scenario must keep, from independent sources."""
     return [
@@ -124,7 +137,7 @@ def _rotation_steps(*, recovered: bool) -> list[Step]:
 
 
 def judge_rotation_probe(evidence: Evidence) -> list[Violation]:
-    """1. A drained after its last task; B, read by a Probe, takes the slot."""
+    """1. A drained after its last task; B, read by a Probe, starts after it."""
     return [
         *common_checks(evidence),
         *check_operation(evidence.operations, [Step(WORKER_B, "probe", "counted", {"count": 1})]),
@@ -192,7 +205,7 @@ def judge_degraded_simple(evidence: Evidence) -> list[Violation]:
         *check_operation(evidence.operations, [Step(WORKER_S, "docker_start")]),
         *check_operation(evidence.operations, steps),
         *check_no_lifecycle(evidence.events, [WORKER_S], STOPPING_ACTIONS),
-        *_owner(evidence, WORKER_S, "resume", orch=True),
+        *_resumed_by_run(evidence, WORKER_S),
         *_intake(evidence, WORKER_S, "open"),
     ]
 

@@ -15,6 +15,7 @@ Layout of ``<run dir>/<scenario>/``:
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from acceptance.judge import (
     contract_from_documents,
     count_claims,
     parse_docker_events,
+    parse_time,
 )
 
 WINDOW_FILE = "window.json"
@@ -57,12 +59,6 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _moment(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise ValueError(f"window time is not a string: {value!r}")
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
 def load_contracts(directory: Path) -> dict[str, WorkerContract]:
     """Read every Worker's ``status`` and ``attempts list`` captures."""
     contracts: dict[str, WorkerContract] = {}
@@ -76,6 +72,20 @@ def load_contracts(directory: Path) -> dict[str, WorkerContract]:
     return contracts
 
 
+def scenario_directories(run_dirs: Iterable[Path]) -> dict[str, Path]:
+    """Map each recorded scenario to its directory across runs.
+
+    A scenario rerun under a later run id wins over the earlier recording,
+    so a rerun of one scenario needs no repeat of the whole run.
+    """
+    found: dict[str, Path] = {}
+    for run_dir in run_dirs:
+        for directory in sorted(run_dir.iterdir()):
+            if directory.is_dir():
+                found[directory.name] = directory
+    return found
+
+
 def load_evidence(directory: Path) -> Evidence:
     """Load one scenario's evidence; a missing required file raises."""
     window = _read_json(directory / WINDOW_FILE)
@@ -84,8 +94,8 @@ def load_evidence(directory: Path) -> Evidence:
     tracker = _read_json(directory / TRACKER_FILE)
     panel_path = directory / PANEL_FILE
     return Evidence(
-        started_at=_moment(window["started_at"]),
-        ended_at=_moment(window["ended_at"]),
+        started_at=parse_time(window["started_at"]),
+        ended_at=parse_time(window["ended_at"]),
         events=tuple(parse_docker_events(lines)),
         operations=tuple(operations),
         contracts=load_contracts(directory / CONTRACT_DIR),

@@ -41,7 +41,7 @@ class Violation:
     message: str
 
 
-def _parse_time(value: object) -> datetime:
+def parse_time(value: object) -> datetime:
     """Parse an ISO time (``Z`` or offset) into an aware UTC datetime."""
     if not isinstance(value, str) or not value:
         raise ValueError(f"not a timestamp: {value!r}")
@@ -55,7 +55,7 @@ def _parse_time(value: object) -> datetime:
 
 
 def _optional_time(value: object) -> datetime | None:
-    return None if value is None else _parse_time(value)
+    return None if value is None else parse_time(value)
 
 
 def _result(document: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -170,8 +170,8 @@ def _command(record: Mapping[str, Any]) -> ContractCommand:
         request_id=str(record["request_id"]),
         acknowledgement=str(record["acknowledgement"]),
         sequence=int(record.get("sequence", 0)),
-        created_at=_parse_time(record["created_at"]),
-        updated_at=_parse_time(record.get("updated_at", record["created_at"])),
+        created_at=parse_time(record["created_at"]),
+        updated_at=parse_time(record.get("updated_at", record["created_at"])),
     )
 
 
@@ -184,7 +184,7 @@ def _attempt(entry: Mapping[str, Any]) -> AttemptRecord:
     return AttemptRecord(
         attempt_id=str(entry["attempt_id"]),
         issue_number=number if isinstance(number, int) else None,
-        started_at=_parse_time(entry["started_at"]),
+        started_at=parse_time(entry["started_at"]),
         finished_at=_optional_time(entry.get("finished_at")),
         lifecycle_state=str(entry.get("lifecycle_state", "")),
         outcome_native=native if isinstance(native, str) else None,
@@ -395,8 +395,9 @@ class TrackerIssue:
 def count_claims(issue_events: Iterable[Mapping[str, Any]]) -> int:
     """Count Claims in an issue's events: each Claim assigns the issue.
 
-    Both engines make a Claim visible as an assignment of the agent's
-    identity, so the count of ``assigned`` events is engine-independent.
+    Both engines make a Claim visible as an assignment of the Worker's
+    GitHub identity, so the count of ``assigned`` events is
+    engine-independent.
     """
     return sum(1 for event in issue_events if event.get("event") == "assigned")
 
@@ -517,7 +518,7 @@ def check_successor_after_predecessor_die(
         if not drains or not starts:
             continue
         predecessor = str(drains[0].get("worker_name"))
-        began = _parse_time(drains[0].get("recorded_at"))
+        began = parse_time(drains[0].get("recorded_at"))
         for start in starts:
             successor = str(start.get("worker_name"))
             if successor == predecessor:

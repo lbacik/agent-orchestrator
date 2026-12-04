@@ -9,7 +9,8 @@
 the acceptance ones) and creates fresh trivial issues for one scenario,
 recorded in ``runs/RUN/fixtures.json``. ``check`` reports every Worker that
 needs attention or is busy, and changes nothing. ``teardown`` closes the run's
-issues and discards the agents' pull requests and branches for them. A
+issues and discards the pull requests and branches the Workers opened for
+them. A
 Worker left ``needs attention`` (or still busy) is reported and its
 repository is left untouched: teardown never cleans it up silently, and it
 exits non-zero so the run can't be mistaken for a clean one.
@@ -21,24 +22,31 @@ import argparse
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
 
 from acceptance.scenarios import SCENARIOS, WORKERS, AcceptanceWorker
 from acceptance.tools import (
     RUNS_DIR,
     Settings,
+    agentfleet_json,
+    envelope_result,
     gh_lines,
+    read_attempt_pages,
     read_json,
     run,
     run_json,
+    utcnow,
     write_json,
 )
 
 FIXTURES_FILE = "fixtures.json"
 TEARDOWN_FILE = "teardown.json"
 
-LABEL_COLORS = {"agent:implement": "0E8A16", "ready-for-agent": "0E8A16"}
+BUSY_PREFIX = "busy: "
+"""Marks a reason that only says the Worker is still working."""
+
+LABEL_COLOR = "0E8A16"
+"""Colour of a queue label that setup creates when the repository lacks it."""
 
 
 @dataclass(frozen=True)
@@ -67,15 +75,10 @@ def fixture_issue(run_id: str, scenario: str, worker: AcceptanceWorker) -> Fixtu
     )
 
 
-def _result(document: Mapping[str, Any]) -> Mapping[str, Any]:
-    result = document.get("result")
-    return result if isinstance(result, Mapping) else document
-
-
 def _attempt_entries(pages: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     entries: list[Mapping[str, Any]] = []
     for page in pages:
-        entries.extend(_result(page).get("attempts") or [])
+        entries.extend(envelope_result(page).get("attempts") or [])
     return entries
 
 
@@ -89,7 +92,7 @@ def needs_attention(
     A Worker needs attention when it is ``recovering``, holds an
     ``attention_required`` Attempt, or is stopped with an unfinished Attempt.
     """
-    snapshot = _result(status)
+    snapshot = envelope_result(status)
     reasons: list[str] = []
     instance = snapshot.get("instance") or {}
     if instance.get("state") == "recovering":
@@ -119,10 +122,19 @@ def needs_attention(
 
 def busy_reason(status: Mapping[str, Any], docker_state: str) -> str | None:
     """Return why a running Worker is busy (an active Attempt), or None."""
-    current = _result(status).get("current_attempt")
+    current = envelope_result(status).get("current_attempt")
     if docker_state == "running" and isinstance(current, Mapping):
         return f"Attempt {current.get('attempt_id', '?')} is active"
     return None
+
+
+def health_label(reasons: Sequence[str]) -> str:
+    """Name a Worker's health for reports: ``ok``, ``BUSY`` or ``NEEDS ATTENTION``."""
+    if not reasons:
+        return "ok"
+    if all(reason.startswith(BUSY_PREFIX) for reason in reasons):
+        return "BUSY"
+    return "NEEDS ATTENTION"
 
 
 def foreign_instances(listing: Mapping[str, Any]) -> list[str]:
@@ -146,10 +158,6 @@ def is_fixture_branch(branch: str, number: int) -> bool:
 
 
 # commands ---------------------------------------------------------------
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _listing(settings: Settings) -> Mapping[str, Any]:
@@ -200,7 +208,7 @@ def setup(settings: Settings, run_id: str, scenario: str) -> None:
         run(
             [
                 "gh", "label", "create", issue.label, "--repo", issue.repository,
-                "--color", LABEL_COLORS.get(issue.label, "0E8A16"), "--force",
+                "--color", LABEL_COLOR, "--force",
             ]
         )
         url = run(
@@ -217,7 +225,7 @@ def setup(settings: Settings, run_id: str, scenario: str) -> None:
                 "repository": issue.repository,
                 "number": number,
                 "url": url,
-                "created_at": _now(),
+                "created_at": utcnow().isoformat(),
             }
         )
         write_json(path, recorded)
@@ -238,42 +246,23 @@ def _worker_health(settings: Settings, listing: Mapping[str, Any]) -> dict[str, 
         if state is None:
             health[name] = []
             continue
-        status = run_json(settings.agentfleet("status", name, "--json"), check=False)
+        status = agentfleet_json(settings, "status", name)
         if not isinstance(status, Mapping) or status.get("ok") is not True:
             health[name] = [f"status unreadable: {status!r}"]
             continue
-        pages = _attempt_pages(settings, name)
+        pages = read_attempt_pages(settings, name)
         reasons = needs_attention(status, pages, state)
         busy = busy_reason(status, state)
         if busy is not None:
-            reasons.append(f"busy: {busy}; drain it before teardown")
+            reasons.append(f"{BUSY_PREFIX}{busy}; drain it first")
         health[name] = reasons
     return health
-
-
-def _attempt_pages(settings: Settings, worker: str) -> list[Mapping[str, Any]]:
-    """Read every ``attempts list`` page of one Worker."""
-    pages: list[Mapping[str, Any]] = []
-    cursor: str | None = None
-    while True:
-        argv = settings.agentfleet("attempts", "list", worker, "--json")
-        if cursor is not None:
-            argv += ["--before", cursor]
-        page = run_json(argv, check=False)
-        if not isinstance(page, Mapping):
-            break
-        pages.append(page)
-        next_cursor = _result(page).get("next_cursor")
-        if page.get("ok") is not True or not isinstance(next_cursor, str) or not next_cursor:
-            break
-        cursor = next_cursor
-    return pages
 
 
 def _cleanup_repository(
     repository: str, numbers: Sequence[int], *, dry_run: bool
 ) -> list[str]:
-    """Close fixture issues, their agent PRs and branches; return the actions."""
+    """Close fixture issues and the Workers' PRs and branches; return the actions."""
     actions: list[str] = []
     pulls = gh_lines(
         [
@@ -323,11 +312,9 @@ def check(settings: Settings) -> int:
     flagged = False
     for name in WORKERS:
         reasons = health.get(name, [])
-        if reasons:
-            flagged = True
-            print(f"NEEDS ATTENTION {name}: {'; '.join(reasons)}")
-        else:
-            print(f"ok {name}")
+        label = health_label(reasons)
+        flagged = flagged or bool(reasons)
+        print(f"{label} {name}: {'; '.join(reasons)}" if reasons else f"{label} {name}")
     return 1 if flagged else 0
 
 
@@ -336,7 +323,7 @@ def teardown(settings: Settings, run_id: str, *, dry_run: bool) -> int:
     listing = preflight(settings)
     recorded: list[dict[str, Any]] = read_json(RUNS_DIR / run_id / FIXTURES_FILE, default=[])
     health = _worker_health(settings, listing)
-    report: dict[str, Any] = {"run": run_id, "at": _now(), "dry_run": dry_run, "workers": {}}
+    report: dict[str, Any] = {"run": run_id, "at": utcnow().isoformat(), "dry_run": dry_run, "workers": {}}
     flagged = False
     for name, worker in WORKERS.items():
         reasons = health.get(name, [])
@@ -346,9 +333,10 @@ def teardown(settings: Settings, run_id: str, *, dry_run: bool) -> int:
         entry: dict[str, Any] = {"repository": worker.repository, "issues": numbers}
         if reasons:
             flagged = True
-            entry["needs_attention"] = reasons
+            entry["health"] = health_label(reasons)
+            entry["reasons"] = reasons
             entry["left_untouched"] = True
-            print(f"NEEDS ATTENTION {name}: {'; '.join(reasons)} - left untouched")
+            print(f"{health_label(reasons)} {name}: {'; '.join(reasons)} - left untouched")
         else:
             entry["actions"] = _cleanup_repository(worker.repository, numbers, dry_run=dry_run)
             for action in entry["actions"]:

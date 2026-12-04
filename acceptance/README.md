@@ -73,9 +73,9 @@ uv sync --locked
 
 CTX=orbstack                     # the same value as ACCEPTANCE_DOCKER_CONTEXT
 dc() { docker --context "$CTX" compose -f acceptance/compose.yaml "$@"; }
-fleet() { uv run agentfleet --context "$CTX" "$@"; }
+af() { uv run agentfleet --context "$CTX" "$@"; }
 
-dc build                         # engines at the pinned refs, and the Orchestrator
+dc --profile orchestrator build  # engines at the pinned refs, and the Orchestrator
 dc create acceptance-a acceptance-b acceptance-s
 dc up -d orchestrator            # the panel at http://127.0.0.1:8000
 uv run python -m acceptance.fixtures preflight
@@ -110,12 +110,14 @@ The window must cover every step, so don't stop the recording early.
 
 ### Reset between scenarios
 
-A scenario starts with every Worker stopped, its Intake open and no other
-Worker in the way. Intake is durable on the Worker's state volume, so a
-fresh volume resets it:
+A scenario starts with every Worker stopped, its Intake open and no
+fixture issue of an earlier scenario left open (a leftover issue would be
+claimed in the next scenario). Teardown closes the run's fixtures so far
+and reports any Worker that is busy or needs attention; Intake is durable
+on the Worker's state volume, so a fresh volume resets it:
 
 ```sh
-uv run python -m acceptance.fixtures check   # must print `ok` for every Worker
+fx teardown --run "$RUN"   # must exit 0 and print no BUSY or NEEDS ATTENTION
 dc stop acceptance-a acceptance-b acceptance-s
 dc rm -f acceptance-a acceptance-b acceptance-s
 docker --context "$CTX" volume rm acceptance_state-a acceptance_state-b acceptance_data-s
@@ -123,8 +125,9 @@ dc create acceptance-a acceptance-b acceptance-s
 ```
 
 Never reset over a `NEEDS ATTENTION` report: stop, investigate, and record
-it in the notes. That is a failed run. Stop busy Workers only once they are
-`paused` (`fleet stop <worker> --expect-repo <repository>` drains one).
+it in the notes. That is a failed run. A `BUSY` Worker is still working:
+let it finish, or drain it (`af stop <worker> --expect-repo <repository>`)
+and stop it once it is `paused`, then run teardown again.
 
 In the panel, switch RUN to STOPPED before changing the settings of the
 next scenario. The recreated containers keep their Selection and Priority
@@ -142,12 +145,12 @@ limit 1; RUN STOPPED.
 1. `fx setup --run "$RUN" --scenario 1-rotation-probe` (one issue for A,
    one for B).
 2. `rec start 1-rotation-probe`.
-3. `dc start acceptance-a`; wait until `fleet status acceptance-a` shows
+3. `dc start acceptance-a`; wait until `af status acceptance-a` shows
    `active` on its fixture issue.
 4. Switch RUN on. Within a Probe cadence (2 minutes) the log shows the
    Probe of B counting 1 and a rotation Drain of A for B.
 5. Wait until A finishes its task: RUN runs `docker stop` A, then starts B.
-6. Wait until `fleet status acceptance-b` shows `active`, then
+6. Wait until `af status acceptance-b` shows `active`, then
    `rec stop 1-rotation-probe`.
 
 Expected: one Operation with `drain` A (`rotation`, successor B) →
@@ -162,7 +165,7 @@ Reset. Panel as in scenario 1.
 2. `rec start 2a-restart-active`.
 3. `dc start acceptance-a`; wait until it is `active`.
 4. Switch RUN on and wait until the panel shows the Drain of A in progress
-   and `fleet status acceptance-a` shows an `orch-` `pending_stop`.
+   and `af status acceptance-a` shows an `orch-` `pending_stop`.
 5. While A is still `active`: `dc restart orchestrator`.
 6. After the restart the panel shows the Drain in progress since the
    command's `created_at`. Wait until A finishes, is stopped, and B is
@@ -181,7 +184,7 @@ Reset. Panel as in scenario 1.
 3. `dc start acceptance-a`; wait until it is `active`.
 4. Switch RUN on and wait until the Drain of A is in progress.
 5. `dc stop orchestrator`, so RUN can't act while A finishes.
-6. Wait until `fleet status acceptance-a` shows `paused` with no current
+6. Wait until `af status acceptance-a` shows `paused` with no current
    Attempt.
 7. `dc start orchestrator`. RUN runs `docker stop` A, confirms `exited`
    and starts B. Wait until B is `active`.
@@ -198,7 +201,7 @@ Reset. Panel as in scenario 1.
 3. `dc start acceptance-a`; wait until it is `active`.
 4. Switch RUN on and wait until the Drain of A is in progress.
 5. Switch RUN to STOPPED.
-6. Check `fleet status acceptance-a`: Intake `open`. Wait one minute.
+6. Check `af status acceptance-a`: Intake `open`. Wait one minute.
 7. `rec stop 3-stop-during-drain`.
 
 Expected: one Operation with `drain` A → `resume` A (`resumed`) → `drain`
@@ -215,8 +218,8 @@ while B runs, and B is stopped once it is `paused`:
 
 1. `dc start acceptance-b`; wait until it is `idle` (it has no fixture
    issue yet).
-2. `fleet stop acceptance-b --expect-repo lbacik/coding-agent-sandbox-b`;
-   wait until `fleet status acceptance-b` shows `paused`.
+2. `af stop acceptance-b --expect-repo lbacik/coding-agent-sandbox-b`;
+   wait until `af status acceptance-b` shows `paused`.
 3. `dc stop acceptance-b`.
 4. `fx setup --run "$RUN" --scenario 4-cli-hold` (one issue for B).
 5. `rec start 4-cli-hold`.
@@ -255,7 +258,7 @@ and `acceptance-b`; Running limit 2; RUN STOPPED.
 3. Switch RUN on. The log shows a `skip` of S with `queue-unknown`.
 4. `dc start acceptance-a`: unselected and idle, it holds one slot that RUN
    never frees.
-5. `dc start acceptance-s`; wait until `fleet status acceptance-s` shows
+5. `dc start acceptance-s`; wait until `af status acceptance-s` shows
    `active` on its fixture issue.
 6. Set the Running limit to 1: RUN drains S (a limit Drain), which stays in
    progress while S works.
@@ -285,10 +288,10 @@ fx teardown --run "$RUN" --dry-run   # shows what it would close and delete
 fx teardown --run "$RUN"
 ```
 
-Teardown closes the run's fixture issues and discards the agents' pull
-requests and branches for them. A Worker left `needs attention` (or still
-busy) is reported as `NEEDS ATTENTION`, its repository is left untouched,
-and teardown exits non-zero. It is never cleaned up silently: investigate
+Teardown closes the run's fixture issues and discards the pull requests
+and branches the Workers opened for them. A Worker left `needs attention`
+is reported as `NEEDS ATTENTION` (a Worker still working as `BUSY`), its
+repository is left untouched, and teardown exits non-zero. It is never cleaned up silently: investigate
 it and add it to the notes.
 
 ## Evidence
@@ -302,10 +305,12 @@ contract reads and the tracker events, plus `fixtures.json`,
 ## Reruns
 
 - Only the invariants and the expected Operation sequence decide a pass;
-  whether the agent did its task well does not.
+  whether the Worker did its task well does not.
 - A scenario interrupted by an external cause (the model failing the task,
   a GitHub rate limit, an engine error unrelated to RUN) may be rerun once
-  under a new run id, with a note in the evidence.
+  under a new run id, with a note in the evidence. Judge both runs
+  together, the rerun last:
+  `ACCEPTANCE_RUN_DIR=acceptance/runs/$RUN:acceptance/runs/$RERUN`.
 - An invariant violation blocks the release with no rerun: a `docker stop`
   without `paused`, an `interrupted` Attempt, or a double Claim.
 
@@ -317,3 +322,8 @@ contract reads and the tracker events, plus `fixtures.json`,
   kind of A's Drain (a rotation victim has zero Uncovered Demand).
 - RUN sends `resume` to a successor only when RUN itself closed its
   Intake, so scenario 1 doesn't require a `resume` of B on fresh volumes.
+- The successor-after-`die` check pairs predecessor and successor through
+  the Operation log's `drain` and `start` entries of one Operation; the
+  order itself comes from Docker. A logged start missing from Docker fails.
+- Claims are counted as `assigned` issue events: both engines make a Claim
+  visible by assigning the issue to the Worker's GitHub identity.

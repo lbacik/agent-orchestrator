@@ -27,10 +27,9 @@ from acceptance.judge import (
     check_successor_after_predecessor_die,
     contract_from_documents,
     count_claims,
+    WORKER_LABEL as LABEL,
     parse_docker_events,
 )
-
-LABEL = "io.github.lbacik.agent-operator.instance"
 
 
 def _ts(minute: int, second: int = 0) -> str:

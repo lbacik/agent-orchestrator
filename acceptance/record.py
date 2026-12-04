@@ -23,7 +23,6 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,15 +39,20 @@ from acceptance.evidence import (
 from acceptance.fixtures import FIXTURES_FILE
 from acceptance.judge import WORKER_LABEL
 from acceptance.scenarios import SCENARIOS, WORKERS
-from acceptance.tools import RUNS_DIR, Settings, gh_lines, read_json, run, write_json
+from acceptance.tools import (
+    RUNS_DIR,
+    Settings,
+    agentfleet_json,
+    gh_lines,
+    read_attempt_pages,
+    read_json,
+    utcnow,
+    write_json,
+)
 
 PID_FILE = "docker-events.pid"
 EVENTS_ERRORS_FILE = "docker-events.err"
 SECOND_INSTANCE_SCENARIO = "5-second-instance"
-
-
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _scenario_dir(run_id: str, scenario: str) -> Path:
@@ -63,7 +67,7 @@ def start(settings: Settings, run_id: str, scenario: str) -> None:
             f"{directory} already holds a recording; use a new run id for a rerun"
         )
     directory.mkdir(parents=True, exist_ok=True)
-    started = _now()
+    started = utcnow()
     argv = settings.docker(
         "events",
         # Unix seconds: replayed from the daemon, so no event is lost while
@@ -116,18 +120,10 @@ def _export_operations(settings: Settings, started: str, ended: str) -> Any:
         return json.loads(response.read().decode("utf-8"))
 
 
-def _agentfleet_json(settings: Settings, *args: str) -> Any:
-    result = run(settings.agentfleet(*args, "--json"), check=False)
-    try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return {"ok": False, "error": {"code": "unreadable", "message": result.stderr.strip()}}
-
-
 def _record_contracts(settings: Settings, directory: Path) -> list[str]:
     """Save each present Worker's status and attempts; return read problems."""
     problems: list[str] = []
-    listing = _agentfleet_json(settings, "ls")
+    listing = agentfleet_json(settings, "ls")
     present = {
         str(entry.get("name"))
         for entry in (listing.get("instances") or [] if isinstance(listing, Mapping) else [])
@@ -135,26 +131,14 @@ def _record_contracts(settings: Settings, directory: Path) -> list[str]:
     for name in WORKERS:
         if name not in present:
             continue
-        status = _agentfleet_json(settings, "status", name)
+        status = agentfleet_json(settings, "status", name)
         write_json(directory / CONTRACT_DIR / f"{name}{STATUS_SUFFIX}", status)
         if not isinstance(status, Mapping) or status.get("ok") is not True:
             problems.append(f"status of {name} unreadable")
-        pages: list[Any] = []
-        cursor: str | None = None
-        while True:
-            args = ["attempts", "list", name]
-            if cursor is not None:
-                args += ["--before", cursor]
-            page = _agentfleet_json(settings, *args)
-            pages.append(page)
-            if not isinstance(page, Mapping) or page.get("ok") is not True:
-                problems.append(f"attempts list of {name} unreadable")
-                break
-            result = page.get("result")
-            next_cursor = result.get("next_cursor") if isinstance(result, Mapping) else None
-            if not isinstance(next_cursor, str) or not next_cursor:
-                break
-            cursor = next_cursor
+        pages = read_attempt_pages(settings, name)
+        last = pages[-1] if pages else None
+        if not isinstance(last, Mapping) or last.get("ok") is not True:
+            problems.append(f"attempts list of {name} unreadable")
         write_json(directory / CONTRACT_DIR / f"{name}{ATTEMPTS_SUFFIX}", pages)
     return problems
 
@@ -186,7 +170,7 @@ def stop(settings: Settings, run_id: str, scenario: str) -> None:
     if "started_at" not in window:
         raise SystemExit(f"no recording was started for {scenario} in run {run_id}")
     _stop_capture(directory)
-    ended = _now().isoformat()
+    ended = utcnow().isoformat()
     window["ended_at"] = ended
     write_json(directory / OPERATIONS_FILE, _export_operations(settings, window["started_at"], ended))
     problems = _record_contracts(settings, directory)

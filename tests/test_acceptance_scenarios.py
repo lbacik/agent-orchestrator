@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from acceptance.evidence import load_evidence
+from acceptance.evidence import load_evidence, scenario_directories
 from acceptance.scenarios import SCENARIOS, WORKER_A, WORKER_B, WORKER_S, judge_scenario
 
 LABEL = "io.github.lbacik.agent-operator.instance"
@@ -291,3 +291,51 @@ def test_missing_evidence_file_is_reported(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         load_evidence(path)
+
+
+def degraded(root: Path, *, already_open: bool) -> ScenarioDir:
+    """Scenario 6 evidence; with ``already_open`` S answered `rejected`."""
+    s = ScenarioDir(root, "6-degraded-simple-coding-agent")
+    s.entry("k", WORKER_S, "skip", "skipped", 1, code="queue-unknown")
+    s.entry("o", WORKER_S, "docker_start", "", 2)
+    s.entry("op", WORKER_S, "drain", "draining", 4, successor="", kind="limit")
+    resume_reason: dict[str, object] = {"already_open": True} if already_open else {}
+    s.entry("op", WORKER_S, "resume", "resumed", 6, **resume_reason)
+    s.entry("op", WORKER_S, "drain", "cancelled", 6, kind="limit", cause="limit-raised")
+    s.event(WORKER_S, "start", 2)
+    commands: list[tuple[str, str, float, float]] = [("stop", "orch-1", 4, 4)]
+    if not already_open:
+        commands.append(("resume", "orch-2", 6, 6))
+    s.contract(WORKER_S, commands, intake="open")
+    return s
+
+
+def test_degraded_simple_coding_agent_passes_with_its_resume(tmp_path: Path) -> None:
+    evidence = load_evidence(degraded(tmp_path, already_open=False).write())
+
+    assert judge_scenario("6-degraded-simple-coding-agent", evidence) == []
+
+
+def test_degraded_simple_coding_agent_accepts_resume_rejected_on_open_intake(
+    tmp_path: Path,
+) -> None:
+    evidence = load_evidence(degraded(tmp_path, already_open=True).write())
+
+    assert judge_scenario("6-degraded-simple-coding-agent", evidence) == []
+
+
+def test_scenario_directories_resolve_across_runs_with_the_rerun_winning(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "run-1"
+    rerun = tmp_path / "run-2"
+    for name in ("1-rotation-probe", "4-cli-hold"):
+        (first / name).mkdir(parents=True)
+    (rerun / "1-rotation-probe").mkdir(parents=True)
+
+    found = scenario_directories([first, rerun])
+
+    assert found == {
+        "1-rotation-probe": rerun / "1-rotation-probe",
+        "4-cli-hold": first / "4-cli-hold",
+    }

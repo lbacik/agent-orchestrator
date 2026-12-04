@@ -14,6 +14,7 @@ import pytest
 
 from acceptance.fixtures import (
     busy_reason,
+    health_label,
     foreign_instances,
     fixture_issue,
     is_fixture_branch,
@@ -152,3 +153,9 @@ def test_settings_environment_wins_over_the_env_file(tmp_path: Path) -> None:
     assert settings.docker_context == "colima"
     assert settings.orchestrator_url == "http://127.0.0.1:9000"
     assert settings.docker("ps") == ["docker", "--context", "colima", "ps"]
+
+
+def test_health_label_tells_busy_from_needs_attention() -> None:
+    assert health_label([]) == "ok"
+    assert health_label(["busy: Attempt implement#6/1 is active"]) == "BUSY"
+    assert health_label(["busy: x", "instance is recovering"]) == "NEEDS ATTENTION"

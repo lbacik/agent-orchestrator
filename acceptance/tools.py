@@ -15,6 +15,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,44 @@ def run_json(argv: list[str], *, check: bool = True) -> Any:
         raise SystemExit(
             f"command did not print JSON: {' '.join(argv)}\n{result.stderr.strip()}"
         ) from exc
+
+
+def utcnow() -> datetime:
+    """Return the current UTC time."""
+    return datetime.now(timezone.utc)
+
+
+def envelope_result(document: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return a producer envelope's ``result``, or the document itself."""
+    result = document.get("result")
+    return result if isinstance(result, Mapping) else document
+
+
+def agentfleet_json(settings: Settings, *args: str) -> Any:
+    """Run ``agentfleet ... --json``; an unreadable answer becomes an error envelope."""
+    result = run(settings.agentfleet(*args, "--json"), check=False)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": {"code": "unreadable", "message": result.stderr.strip()}}
+
+
+def read_attempt_pages(settings: Settings, worker: str) -> list[Any]:
+    """Read every ``attempts list`` page of one Worker, stopping at an error."""
+    pages: list[Any] = []
+    cursor: str | None = None
+    while True:
+        args = ["attempts", "list", worker]
+        if cursor is not None:
+            args += ["--before", cursor]
+        page = agentfleet_json(settings, *args)
+        pages.append(page)
+        if not isinstance(page, Mapping) or page.get("ok") is not True:
+            return pages
+        next_cursor = envelope_result(page).get("next_cursor")
+        if not isinstance(next_cursor, str) or not next_cursor:
+            return pages
+        cursor = next_cursor
 
 
 def gh_lines(argv: list[str]) -> list[Any]:
