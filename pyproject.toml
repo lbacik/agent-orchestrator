@@ -29,9 +29,17 @@ dev = [
 
 [tool.mypy]
 strict = true
-files = ["src", "tests"]
+files = ["src", "tests", "acceptance"]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
+# The realhost judge needs a recorded run on a real Docker host: select it
+# explicitly with `pytest -m realhost acceptance` (see acceptance/README.md).
+addopts = ["-m", "not realhost"]
+# Dump every thread's stack when a test runs over two minutes, so a hang
+# in CI shows where it is stuck.
+faulthandler_timeout = 120
 markers = [
     "docker: tests that need a real Docker daemon with stub-producer containers",
+    "realhost: the release acceptance judge over a recorded real-host run",
 ]

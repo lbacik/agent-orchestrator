@@ -52,6 +52,11 @@ uv run pytest                     # Inventory core, page, fragment and asset tes
 uv run mypy                       # type checking
 ```
 
+Every operational release also passes the real-host gate in
+[`acceptance/`](acceptance/README.md): a runbook for the six release
+scenarios, Compose definitions for the acceptance Workers, fixture scripts
+and the `pytest -m realhost` judge, which default test runs leave out.
+
 ## Docker
 
 Build the image (it contains the app, its templates and static assets, the
