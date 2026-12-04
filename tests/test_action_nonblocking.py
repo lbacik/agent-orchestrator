@@ -102,7 +102,7 @@ def test_hung_victim_postpones_docker_stop() -> None:
     host.set_offline_hung("low", False)
     core.cycle()
     assert host.stop_calls == ["c-low"]
-    assert core.drains_in_progress == ()
+    assert len(core.drains_in_progress) == 0
 
 
 def test_hung_action_does_not_block_other_worker() -> None:

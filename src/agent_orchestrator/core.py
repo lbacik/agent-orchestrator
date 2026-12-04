@@ -1756,15 +1756,20 @@ class OrchestratorCore:
     ) -> bool:
         """Send `resume` and log it; `rejected` on open Intake is success."""
         resume_container = self._container_for_id(container_id)
+        resume_fresh: WorkerStatus | None = None
         if resume_container is not None:
-            if self._fresh_action_status(resume_container) is None:
+            resume_fresh = self._fresh_action_status(resume_container)
+            if resume_fresh is None:
                 self._log_skip(worker_name, "status-pending", {})
                 return False
         resume_id = self._new_orch_request_id()
         request_resume = getattr(self._host, "request_resume", None)
         if request_resume is None:
             return False
-        expect_repo = self._expect_repo_for(container_id)
+        if resume_fresh is not None:
+            expect_repo = self._repo_from_status(resume_fresh)
+        else:
+            expect_repo = self._expect_repo_for(container_id)
         if not expect_repo:
             self._log_rotation(
                 operation_id=operation_id,
@@ -1782,10 +1787,13 @@ class OrchestratorCore:
             request_resume(container_id, resume_id, expect_repo)
         except HostError as exc:
             if exc.outcome == "rejected":
-                try:
-                    intake = self._read_intake(container_id)
-                except Exception:
-                    intake = ""
+                if resume_fresh is not None:
+                    intake = self._intake_from_status(resume_fresh)
+                else:
+                    try:
+                        intake = self._read_intake(container_id)
+                    except Exception:
+                        intake = ""
                 if intake == "open":
                     self._log_rotation(
                         operation_id=operation_id,
@@ -1897,10 +1905,11 @@ class OrchestratorCore:
         victim_container_id: str | None = None
         if len(victim_matches) == 1 and victim_matches[0].docker_state == "running":
             victim_container_id = victim_matches[0].container_id
-            if self._fresh_action_status(victim_matches[0]) is None:
+            cancel_fresh = self._fresh_action_status(victim_matches[0])
+            if cancel_fresh is None:
                 self._log_skip(drain.victim, "status-pending", {})
                 return
-            victim_running_owned = self._is_run_owned(victim_container_id)
+            victim_running_owned = self._is_run_owned_status(cancel_fresh)
         if victim_running_owned and victim_container_id is not None:
             resumed = self._resume_and_log(
                 operation_id=drain.operation_id,
@@ -2319,8 +2328,10 @@ class OrchestratorCore:
         command ended ambiguously and stays persisted for a same-id retry.
         """
         victim_container = self._container_for_id(victim_container_id)
+        victim_fresh: WorkerStatus | None = None
         if victim_container is not None:
-            if self._fresh_action_status(victim_container) is None:
+            victim_fresh = self._fresh_action_status(victim_container)
+            if victim_fresh is None:
                 self._log_skip(victim_name, "status-pending", {})
                 return None
         pending = self._store.get_pending_for_worker(victim_name, "stop")
@@ -2346,7 +2357,10 @@ class OrchestratorCore:
         else:
             request_id = self._new_orch_request_id()
             operation_id_to_log = operation_id
-            fresh_repo = self._expect_repo_for(victim_container_id)
+            if victim_fresh is not None:
+                fresh_repo = self._repo_from_status(victim_fresh)
+            else:
+                fresh_repo = self._expect_repo_for(victim_container_id)
             if not fresh_repo:
                 self._log_rotation(
                     operation_id=operation_id_to_log,
@@ -2399,8 +2413,10 @@ class OrchestratorCore:
     ) -> str | None:
         """Persist a `resume` before sending; retry keeps the same request id."""
         resume_container = self._container_for_id(container_id)
+        send_fresh: WorkerStatus | None = None
         if resume_container is not None:
-            if self._fresh_action_status(resume_container) is None:
+            send_fresh = self._fresh_action_status(resume_container)
+            if send_fresh is None:
                 self._log_skip(worker_name, "status-pending", {})
                 return None
         pending = self._store.get_pending_for_worker(worker_name, "resume")
@@ -2427,7 +2443,10 @@ class OrchestratorCore:
         else:
             request_id = self._new_orch_request_id()
             operation_id_to_log = operation_id
-            fresh_repo = self._expect_repo_for(container_id)
+            if send_fresh is not None:
+                fresh_repo = self._repo_from_status(send_fresh)
+            else:
+                fresh_repo = self._expect_repo_for(container_id)
             if not fresh_repo:
                 self._log_rotation(
                     operation_id=operation_id_to_log,
@@ -2514,7 +2533,8 @@ class OrchestratorCore:
             # otherwise leave the entry for the next ranking pass.
             # Fresh reads never block: a hung status or command read
             # postpones only this retry to a later cycle.
-            if self._fresh_action_status(container) is None:
+            stop_fresh = self._fresh_action_status(container)
+            if stop_fresh is None:
                 self._log_skip(pending.worker_name, "status-pending", {})
                 continue
             try:
@@ -2528,7 +2548,7 @@ class OrchestratorCore:
                     # Command not yet committed: still retry the mutation.
                     fresh_command = "not-found"
                 else:
-                    self._log_skip(pending.worker_name, "status-pending", {})
+                    self._log_skip(pending.worker_name, "command-pending", {})
                     continue
             if fresh_command is None:
                 # Pending command read: postpone this retry only.
@@ -2667,7 +2687,8 @@ class OrchestratorCore:
             if container.docker_state != "running":
                 self._store.clear_pending_command(pending.request_id)
                 continue
-            if self._fresh_action_status(container) is None:
+            resume_fresh = self._fresh_action_status(container)
+            if resume_fresh is None:
                 self._log_skip(pending.worker_name, "status-pending", {})
                 continue
             try:
@@ -2680,14 +2701,12 @@ class OrchestratorCore:
                 if exc.outcome == "rejected":
                     fresh_command = "not-found"
                 else:
-                    self._log_skip(pending.worker_name, "status-pending", {})
+                    self._log_skip(pending.worker_name, "command-pending", {})
                     continue
             if fresh_command is None:
                 self._log_skip(pending.worker_name, "command-pending", {})
                 continue
-            status = self._read_gate_status(container)
-            if status is None:
-                continue
+            status = resume_fresh
             if status.intake != "closed":
                 self._store.clear_pending_command(pending.request_id)
                 continue
@@ -2914,10 +2933,33 @@ class OrchestratorCore:
         )
         if status is None:
             return None
+        return self._repo_from_status(status)
+
+    def _repo_from_status(self, status: WorkerStatus) -> str | None:
+        """Return the Worker's own repository from a fresh status, if known."""
         repository = getattr(status, "repository", "")
         if isinstance(repository, str) and repository:
             return repository
         return None
+
+    def _intake_from_status(self, status: WorkerStatus) -> str:
+        """Return the Intake state from a fresh status, or unknown."""
+        intake = getattr(status, "intake", "unknown")
+        if isinstance(intake, str) and intake in ("open", "closed"):
+            return intake
+        return "unknown"
+
+    def _is_run_owned_status(self, status: WorkerStatus) -> bool:
+        """Return True when RUN itself closed the Intake in a fresh status."""
+        newest = self._newest_stop_resume(status)
+        if newest is None:
+            return False
+        request_id = getattr(newest, "request_id", None)
+        if request_id is None and isinstance(newest, dict):
+            request_id = newest.get("request_id")
+        return isinstance(request_id, str) and request_id.startswith(
+            ORCH_REQUEST_PREFIX
+        )
 
     def _read_offline_attempts(
         self, container: DiscoveredContainer
@@ -3440,8 +3482,9 @@ class OrchestratorCore:
                 )
                 self._drain_pop(drain)
                 return
-            if self._drain_ready(drain) != "ready":
-                if self._drain_ready(drain) == "superseded":
+            limit_ready = self._drain_ready(drain)
+            if limit_ready != "ready":
+                if limit_ready == "superseded":
                     self._log_rotation(
                         operation_id=drain.operation_id,
                         worker_name=drain.victim,
@@ -3534,9 +3577,9 @@ class OrchestratorCore:
             self._drain_pop(drain)
             return
         # Safety: never Docker-stop before paused with no Attempt after RUN stop.
-        if self._drain_ready(drain) != "ready":
-            superseded = self._drain_ready(drain) == "superseded"
-            if superseded:
+        rotation_ready = self._drain_ready(drain)
+        if rotation_ready != "ready":
+            if rotation_ready == "superseded":
                 self._log_rotation(
                     operation_id=drain.operation_id,
                     worker_name=drain.successor,
