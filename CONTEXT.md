@@ -40,6 +40,10 @@ _Avoid_: Offline Read (which is networkless and never reaches the tracker), dry 
 A networkless, read-only look at a stopped Worker's volume through its own image, without starting the engine or reaching the tracker.
 _Avoid_: Probe (which reaches the tracker), offline status
 
+**Unstarted Worker**:
+A stopped Worker whose state volume records no Target Repository (the contract's Unstarted Instance): its Offline Read names no repository, yet its Gate can be clear and it is probed like any stopped Worker. It stops being one once its engine has started and recorded the repository.
+_Avoid_: fresh Worker, new Worker, never-started Worker
+
 **Priority**:
 The operator's integer rank of a Worker from 0 to 100, kept by Worker name; a higher value wins a slot first. A newly discovered Worker has Priority 50.
 _Avoid_: weight, order
