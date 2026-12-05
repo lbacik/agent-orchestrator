@@ -58,7 +58,11 @@ have disjoint Demand:
   `docs/agents/project-profile.yml`; `lbacik/simple-coding-agent-sandbox`
   carries `docs/agents/simple-coding-agent-profile.yml`.
 - A fine-grained PAT for the three repositories (contents, issues and pull
-  requests, read & write) and the model credentials of both engines.
+  requests, read & write) and the model credentials of both engines. The
+  repositories are public, so reads succeed even with a read-only token: a
+  Worker halting `claim-interrupted` on a 403 "Resource not accessible by
+  personal access token" from `.../assignees` means the PAT lacks issues
+  or pull requests write.
 - `uv` and an authenticated `gh` with write access to the three
   repositories (fixture issues are created and closed as you).
 - An Orchestrator build with `queue list` and the Probe (contract 1.3).
@@ -292,7 +296,10 @@ Teardown closes the run's fixture issues and discards the pull requests
 and branches the Workers opened for them. A Worker left `needs attention`
 is reported as `NEEDS ATTENTION` (a Worker still working as `BUSY`), its
 repository is left untouched, and teardown exits non-zero. It is never cleaned up silently: investigate
-it and add it to the notes.
+it and add it to the notes. A Worker whose container was never started
+(Docker state `created`) holds no Attempt and is reported `ok` even when
+its status can't be read offline, as simple-coding-agent's can't before its
+first start.
 
 ## Evidence
 

@@ -7,18 +7,24 @@ branches agents opened for the run's fixture issues.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import acceptance.fixtures
+import acceptance.tools
+
 from acceptance.fixtures import (
+    _cleanup_repository,
     busy_reason,
     health_label,
     foreign_instances,
     fixture_issue,
     is_fixture_branch,
     needs_attention,
+    unreadable_status_reasons,
 )
 from acceptance.scenarios import WORKERS
 from acceptance.tools import Settings, read_env_file
@@ -159,3 +165,46 @@ def test_health_label_tells_busy_from_needs_attention() -> None:
     assert health_label([]) == "ok"
     assert health_label(["busy: Attempt implement#6/1 is active"]) == "BUSY"
     assert health_label(["busy: x", "instance is recovering"]) == "NEEDS ATTENTION"
+
+
+def test_teardown_dry_run_lists_fixture_branches_from_raw_gh_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`gh api --jq` prints a string result raw (`main`), not as JSON (`"main"`)."""
+
+    def fake_gh(argv: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(argv)
+        if "/pulls" in joined:
+            stdout = ""
+        elif "/branches" in joined:
+            # What `gh api ... --jq` prints for the query teardown sends.
+            query = argv[argv.index("--jq") + 1]
+            stdout = (
+                "main\nagent/issue-7\n"
+                if query == ".[].name"
+                else '{"name":"main"}\n{"name":"agent/issue-7"}\n'
+            )
+        elif argv[:3] == ["gh", "issue", "view"]:
+            stdout = "OPEN\n"
+        else:
+            raise AssertionError(f"unexpected command: {joined}")
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(acceptance.tools, "run", fake_gh)
+    monkeypatch.setattr(acceptance.fixtures, "run", fake_gh)
+
+    actions = _cleanup_repository("lbacik/sandbox", [7], dry_run=True)
+
+    assert actions == [
+        "delete branch lbacik/sandbox:agent/issue-7",
+        "close issue lbacik/sandbox#7",
+    ]
+
+
+def test_unreadable_status_of_a_never_started_worker_does_not_block_teardown() -> None:
+    """simple-coding-agent can't read a volume it never ran on (no instance identity)."""
+    refusal = {"ok": False, "error": {"code": "internal", "message": "instance.json is missing"}}
+
+    assert unreadable_status_reasons(refusal, "created") == []
+    assert unreadable_status_reasons(refusal, "exited") == [f"status unreadable: {refusal!r}"]
+    assert unreadable_status_reasons(None, "running") == ["status unreadable: None"]

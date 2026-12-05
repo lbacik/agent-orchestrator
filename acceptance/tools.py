@@ -152,7 +152,11 @@ def read_attempt_pages(settings: Settings, worker: str) -> list[Any]:
 
 
 def gh_lines(argv: list[str]) -> list[Any]:
-    """Run ``gh api ... --jq '.[]'`` and parse one JSON value per line."""
+    """Run ``gh api ... --jq '.[] | {...}'`` and parse one JSON value per line.
+
+    The query must yield objects or arrays: ``--jq`` prints a string result
+    raw, which is not JSON.
+    """
     result = run(argv)
     return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
