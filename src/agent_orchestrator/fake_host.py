@@ -123,6 +123,8 @@ class FakeHost:
         # the next discovery (the next cycle).
         self.status_reads_finish_next_cycle: bool = False
         self._hung_status: set[str] = set()
+        # Exceptions a finished status read raises, by Worker name.
+        self.status_read_errors: dict[str, Exception] = {}
         self._offline_read_seq: int = 0
         self._active_offline_reads: dict[str, _GateReadRecord] = {}
         self.hold_offline_reads: bool = False
@@ -469,6 +471,9 @@ class FakeHost:
                 "unavailable", f"Unknown container: {record.container_id}."
             )
         worker_name = target.worker_name
+        error = self.status_read_errors.get(worker_name)
+        if error is not None:
+            raise error
         self._ensure_drain_state(worker_name, target.docker_state)
         attempt = self._attempts.get(worker_name)
         return WorkerStatus(
@@ -911,6 +916,9 @@ class FakeHost:
         if target is None:
             raise QueueUnavailableError(f"Unknown container: {container_id}.")
         worker_name = target.worker_name
+        error = self.status_read_errors.get(worker_name)
+        if error is not None:
+            raise error
         self._ensure_drain_state(worker_name, target.docker_state)
         self.status_reads.append(container_id)
         self.calls.append(("status", container_id))

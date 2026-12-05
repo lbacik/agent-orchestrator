@@ -187,6 +187,9 @@ def format_entry_text(entry: OperationEntry) -> str:
                 f" (container {container}): probe {entry.outcome} ({entry.outcome})"
             )
         queue_reason = str(reason.get("reason", entry.outcome))
+        detail = reason.get("detail")
+        if detail:
+            queue_reason = f"{queue_reason}; detail: {detail}"
         return (
             f"{when} run probed Worker {worker}"
             f" (container {container}): probe {entry.outcome} "
@@ -235,6 +238,9 @@ def format_entry_text(entry: OperationEntry) -> str:
             )
         if entry.action == "skip":
             code = str(reason.get("code", "skipped"))
+            detail = reason.get("detail")
+            if detail:
+                code = f"{code} (detail: {detail})"
             return f"{when} run skipped Worker {worker}: {code} ({entry.outcome})"
         if entry.action == "docker-unreadable":
             return f"{when} run could not read Docker state: docker-unreadable ({entry.outcome})"
