@@ -248,9 +248,9 @@ class OrchestratorCore:
         self._cycles_completed: int = 0
         self._first_cycle_view: bool = False
         self._last_skip: dict[str, str] = {}
-        # Selected Workers the start pass last saw running alone; a skip
-        # record is cleared only when a Worker enters or leaves this set.
-        self._skip_running: set[str] = set()
+        # Selected Workers `_run_starts` last saw running alone. A Worker's
+        # `_last_skip` code is dropped only when it enters or leaves this set.
+        self._last_seen_running: set[str] = set()
         self._just_started: set[str] = set()
         self._run_stopped: set[str] = set()
         self._probe_in_flight: _ProbeInFlight | None = None
@@ -869,19 +869,20 @@ class OrchestratorCore:
         ranked = rank_workers(allocatable)
         ranked_names = [worker.worker_name for worker in ranked]
         uncovered = uncovered_by_rank(ranked_names, queues)
-        # A Worker that starts or stops opens a new skip record, so its
+        # A Worker that starts or stops drops its last skip code, so its
         # start skips are logged again once it is stopped. While it keeps
         # running, a skip logged for it is not written again every cycle.
         running_now: set[str] = set()
         for worker_name, matches in grouped.items():
             if len(matches) != 1 or matches[0].docker_state != "running":
                 continue
-            worker_settings = self._store.get_worker(worker_name)
-            if worker_settings is not None and worker_settings.selected:
+            settings = self._store.get_worker(worker_name)
+            assert settings is not None
+            if settings.selected:
                 running_now.add(worker_name)
-        for worker_name in running_now ^ self._skip_running:
+        for worker_name in running_now ^ self._last_seen_running:
             self._last_skip.pop(worker_name, None)
-        self._skip_running = running_now
+        self._last_seen_running = running_now
         # Duplicate and missing skips for selected Workers.
         for worker_name in sorted(present):
             matches = grouped[worker_name]

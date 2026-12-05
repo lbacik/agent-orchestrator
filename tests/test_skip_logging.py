@@ -75,9 +75,22 @@ def idle_running_worker() -> tuple[FakeHost, OrchestratorCore]:
     host.set_queue_items("solo", [QueueItem("org/repo", 1)])
     core = make_core(host)
     core.set_selected("solo", True)
+    run_with_limit_one(core)
+    return host, core
+
+
+def select_low_high_pair(core: OrchestratorCore) -> None:
+    """Select `low` (Priority 10) and `high` (Priority 90)."""
+    core.set_selected("low", True)
+    core.set_selected("high", True)
+    core.set_priority("low", 10)
+    core.set_priority("high", 90)
+
+
+def run_with_limit_one(core: OrchestratorCore) -> None:
+    """Turn RUN on with a Running limit of 1."""
     core.set_running_limit(1)
     core.set_run_enabled(True)
-    return host, core
 
 
 def test_idle_running_worker_logs_no_skip_when_reads_finish_late() -> None:
@@ -104,12 +117,8 @@ def test_pending_drain_victim_logs_status_pending_once() -> None:
     host = FakeHost([container("low", "running"), container("high", "running")])
     host.hold_status_reads = True
     core = make_core(host)
-    core.set_selected("low", True)
-    core.set_selected("high", True)
-    core.set_priority("low", 10)
-    core.set_priority("high", 90)
-    core.set_running_limit(1)
-    core.set_run_enabled(True)
+    select_low_high_pair(core)
+    run_with_limit_one(core)
     for _ in range(6):
         core.cycle()
     assert skips(core, "low").count("status-pending") == 1
@@ -128,13 +137,9 @@ def test_orphaned_paused_victim_resumes_when_reads_finish_late() -> None:
     )
     host.set_queue_items("low", [QueueItem("org/repo", 1)])
     first = make_core(host)
-    first.set_selected("low", True)
-    first.set_selected("high", True)
-    first.set_priority("low", 10)
-    first.set_priority("high", 90)
+    select_low_high_pair(first)
     first.cycle()
-    first.set_running_limit(1)
-    first.set_run_enabled(True)
+    run_with_limit_one(first)
     set_docker_state(host, "high", "stopped")
     first.cycle()
     assert first.drains_in_progress == ("low",)
@@ -144,12 +149,8 @@ def test_orphaned_paused_victim_resumes_when_reads_finish_late() -> None:
     host.set_queue_items("high", [])
     host.status_reads_finish_next_cycle = True
     second = make_core(host)
-    second.set_selected("low", True)
-    second.set_selected("high", True)
-    second.set_priority("low", 10)
-    second.set_priority("high", 90)
-    second.set_running_limit(1)
-    second.set_run_enabled(True)
+    select_low_high_pair(second)
+    run_with_limit_one(second)
     for _ in range(6):
         second.cycle()
     assert host.get_intake("low") == "open"
@@ -165,14 +166,12 @@ def test_start_skip_logged_again_after_worker_runs_and_stops() -> None:
     current = [utc()]
     core = make_core(host, current)
     core.set_selected("solo", True)
-    core.set_running_limit(1)
-    core.set_run_enabled(True)
+    run_with_limit_one(core)
     core.cycle()
     core.cycle()
     core.cycle()
     assert skips(core, "solo")[-1] == "no-uncovered-demand"
-    before = skips(core, "solo").count("no-uncovered-demand")
-    assert before == 1
+    assert skips(core, "solo").count("no-uncovered-demand") == 1
     set_docker_state(host, "solo", "running")
     core.cycle()
     # A long run, so stopping it is not an early exit with a backoff.
