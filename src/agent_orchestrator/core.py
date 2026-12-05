@@ -35,6 +35,15 @@ from agent_orchestrator.operation_log import (
     format_entry_text,
     group_by_operation,
 )
+from agent_orchestrator.read_failures import (
+    OFFLINE_READ,
+    ONLINE_QUEUE_READ,
+    PROBE,
+    STATUS_READ,
+    ReadFailureLog,
+    cap_detail,
+    describe_cause,
+)
 from agent_orchestrator.state_store import READ_ONLY_MESSAGE, StateStore
 
 WorkerDockerState = Literal["running", "stopped", "duplicate", "missing"]
@@ -273,6 +282,11 @@ class OrchestratorCore:
         # read). The cycle start, a Docker start or stop (_send_docker) and a
         # contract stop or resume (_send_intake_command) drop them.
         self._cycle_action_statuses: dict[str, tuple[str, WorkerStatus]] = {}
+        # The cause of each Worker's latest fresh action status read that
+        # failed, with the container it was read from. A success or a read
+        # dropped past its budget forgets it: only a failure is unreadable.
+        self._action_status_failures: dict[str, tuple[str, str]] = {}
+        self._read_failures = ReadFailureLog()
         self._action_command_reads_in_flight: dict[str, _ActionCommandInFlight] = {}
         self._action_command_threads: dict[str, _ActionCommandThreadInFlight] = {}
         self._drains: dict[str, _Drain] = {}
@@ -800,6 +814,40 @@ class OrchestratorCore:
             outcome="skipped",
         )
 
+    def _log_status_skip(self, worker_name: str) -> None:
+        """Log why a Worker has no fresh action status this cycle.
+
+        `status-unreadable` with its cause when the latest fresh read
+        failed; `status-pending` while a read is still in flight or after
+        one was dropped past its budget. Either way the action waits.
+        """
+        failure = self._action_status_failures.get(worker_name)
+        if failure is not None:
+            _, cause = failure
+            self._log_skip(
+                worker_name, "status-unreadable", {"detail": cap_detail(cause)}
+            )
+            return
+        self._log_skip(worker_name, "status-pending", {})
+
+    def _read_failed(self, worker_name: str, kind: str, exc: BaseException) -> str:
+        """Log one failed host read of `kind` and return its cause."""
+        cause = describe_cause(exc)
+        self._read_failures.failed(worker_name, kind, cause)
+        return cause
+
+    def _action_status_failed(
+        self, worker_name: str, container_id: str, exc: BaseException
+    ) -> None:
+        """Remember that a Worker's fresh action status read failed."""
+        cause = self._read_failed(worker_name, STATUS_READ, exc)
+        self._action_status_failures[worker_name] = (container_id, cause)
+
+    def _action_status_succeeded(self, worker_name: str) -> None:
+        """Forget a Worker's failed action status read after a success."""
+        self._action_status_failures.pop(worker_name, None)
+        self._read_failures.succeeded(worker_name, STATUS_READ)
+
     def _queue_skip_code(
         self, worker_name: str, container: DiscoveredContainer | None, now: datetime
     ) -> str:
@@ -980,7 +1028,7 @@ class OrchestratorCore:
             # Fresh action-candidate read: a hung read postpones only this
             # Worker to a later cycle, never the whole cycle.
             if self._fresh_action_status(container) is None:
-                self._log_skip(worker_name, "status-pending", {})
+                self._log_status_skip(worker_name)
                 continue
             if self._is_hold(worker_name):
                 self._log_skip(
@@ -1352,6 +1400,7 @@ class OrchestratorCore:
         self._offline_threads.pop(worker_name, None)
         self._action_status_reads_in_flight.pop(worker_name, None)
         self._action_status_threads.pop(worker_name, None)
+        self._action_status_failures.pop(worker_name, None)
         self._cycle_action_statuses.pop(worker_name, None)
         for request_id in list(self._action_command_reads_in_flight):
             flight = self._action_command_reads_in_flight[request_id]
@@ -1378,48 +1427,38 @@ class OrchestratorCore:
         # Fall back to the blocking read for Hosts without the pair.
         try:
             if callable(starter) and callable(poller):
-                read_id = starter(container.container_id)
-                try:
-                    result = poller(read_id)
-                except Exception:
-                    return
+                result = poller(starter(container.container_id))
                 if result is not None:
                     self._gate_status[worker_name] = result
                     self._gate_status_container[worker_name] = (
                         container.container_id
                     )
+                    self._read_failures.succeeded(worker_name, STATUS_READ)
             else:
                 reader = getattr(self._host, "read_status", None)
                 if reader is not None:
-                    try:
-                        result2 = reader(container.container_id)
-                    except Exception:
-                        return
+                    result2 = reader(container.container_id)
                     if isinstance(result2, WorkerStatus):
                         self._gate_status[worker_name] = result2
                         self._gate_status_container[worker_name] = (
                             container.container_id
                         )
-        except Exception:
+                        self._read_failures.succeeded(worker_name, STATUS_READ)
+        except Exception as exc:
+            self._read_failed(worker_name, STATUS_READ, exc)
             return
         try:
             starter_o = getattr(self._host, "start_offline_read", None)
             poller_o = getattr(self._host, "poll_offline_read", None)
             if callable(starter_o) and callable(poller_o):
-                read_id_o = starter_o(container.container_id)
-                try:
-                    result_o = poller_o(read_id_o)
-                except Exception:
-                    return
+                result_o = poller_o(starter_o(container.container_id))
                 if result_o is not None:
-                    try:
-                        items = tuple(result_o)
-                    except TypeError:
-                        return
+                    items = tuple(result_o)
                     self._gate_offline[worker_name] = items
                     self._gate_offline_container[worker_name] = (
                         container.container_id
                     )
+                    self._read_failures.succeeded(worker_name, OFFLINE_READ)
             else:
                 for attr in (
                     "read_attempts_offline",
@@ -1429,22 +1468,18 @@ class OrchestratorCore:
                     reader_o = getattr(self._host, attr, None)
                     if reader_o is None:
                         continue
-                    try:
-                        result_o2 = reader_o(container.container_id)
-                    except Exception:
-                        return
+                    result_o2 = reader_o(container.container_id)
                     if result_o2 is None:
                         return
-                    try:
-                        items2 = tuple(result_o2)
-                    except TypeError:
-                        return
+                    items2 = tuple(result_o2)
                     self._gate_offline[worker_name] = items2
                     self._gate_offline_container[worker_name] = (
                         container.container_id
                     )
+                    self._read_failures.succeeded(worker_name, OFFLINE_READ)
                     break
-        except Exception:
+        except Exception as exc:
+            self._read_failed(worker_name, OFFLINE_READ, exc)
             return
 
     def _drop_stale_action_state(
@@ -1463,6 +1498,10 @@ class OrchestratorCore:
             status_holder = self._action_status_threads[worker_name]
             if alive.get(worker_name) != status_holder.container_id:
                 self._action_status_threads.pop(worker_name, None)
+        for worker_name in list(self._action_status_failures):
+            failed_container_id, _ = self._action_status_failures[worker_name]
+            if alive.get(worker_name) != failed_container_id:
+                self._action_status_failures.pop(worker_name, None)
         for request_id in list(self._action_command_reads_in_flight):
             command_flight = self._action_command_reads_in_flight[request_id]
             if alive.get(command_flight.worker_name) != command_flight.container_id:
@@ -1481,7 +1520,10 @@ class OrchestratorCore:
         if callable(starter):
             try:
                 read_id = starter(container.container_id)
-            except Exception:
+            except Exception as exc:
+                self._action_status_failed(
+                    worker_name, container.container_id, exc
+                )
                 return
             self._action_status_reads_in_flight[worker_name] = (
                 _GateReadInFlight(
@@ -1526,8 +1568,11 @@ class OrchestratorCore:
                 else:
                     try:
                         result = poller(flight.read_id)
-                    except Exception:
+                    except Exception as exc:
                         self._action_status_reads_in_flight.pop(worker_name, None)
+                        self._action_status_failed(
+                            worker_name, container.container_id, exc
+                        )
                         return None
                     if result is None:
                         elapsed = (now - flight.started_at).total_seconds()
@@ -1535,9 +1580,11 @@ class OrchestratorCore:
                             self._action_status_reads_in_flight.pop(
                                 worker_name, None
                             )
+                            self._action_status_failures.pop(worker_name, None)
                         return None
                     self._action_status_reads_in_flight.pop(worker_name, None)
                     if isinstance(result, WorkerStatus):
+                        self._action_status_succeeded(worker_name)
                         return result
                     return None
         holder = self._action_status_threads.get(worker_name)
@@ -1549,13 +1596,18 @@ class OrchestratorCore:
                 elapsed = (now - holder.started_at).total_seconds()
                 if elapsed >= ACTION_BUDGET_SECONDS:
                     self._action_status_threads.pop(worker_name, None)
+                    self._action_status_failures.pop(worker_name, None)
                 return None
             error = holder.error
             result_t = holder.result
             self._action_status_threads.pop(worker_name, None)
-            if error is not None or result_t is None:
+            if error is not None:
+                self._action_status_failed(
+                    worker_name, container.container_id, error
+                )
                 return None
             if isinstance(result_t, WorkerStatus):
+                self._action_status_succeeded(worker_name)
                 return result_t
             return None
         return None
@@ -1823,7 +1875,7 @@ class OrchestratorCore:
         if resume_container is not None:
             resume_fresh = self._fresh_action_status(resume_container)
             if resume_fresh is None:
-                self._log_skip(worker_name, "status-pending", {})
+                self._log_status_skip(worker_name)
                 return False
         resume_id = self._new_orch_request_id()
         if getattr(self._host, "request_resume", None) is None:
@@ -1971,7 +2023,7 @@ class OrchestratorCore:
             victim_container_id = victim_matches[0].container_id
             cancel_fresh = self._fresh_action_status(victim_matches[0])
             if cancel_fresh is None:
-                self._log_skip(drain.victim, "status-pending", {})
+                self._log_status_skip(drain.victim)
                 return
             victim_running_owned = self._is_run_owned_status(cancel_fresh)
         if victim_running_owned and victim_container_id is not None:
@@ -2396,7 +2448,7 @@ class OrchestratorCore:
         if victim_container is not None:
             victim_fresh = self._fresh_action_status(victim_container)
             if victim_fresh is None:
-                self._log_skip(victim_name, "status-pending", {})
+                self._log_status_skip(victim_name)
                 return None
         pending = self._store.get_pending_for_worker(victim_name, "stop")
         if pending is not None:
@@ -2482,7 +2534,7 @@ class OrchestratorCore:
         if resume_container is not None:
             send_fresh = self._fresh_action_status(resume_container)
             if send_fresh is None:
-                self._log_skip(worker_name, "status-pending", {})
+                self._log_status_skip(worker_name)
                 return None
         pending = self._store.get_pending_for_worker(worker_name, "resume")
         if pending is not None:
@@ -2601,7 +2653,7 @@ class OrchestratorCore:
             # postpones only this retry to a later cycle.
             stop_fresh = self._fresh_action_status(container)
             if stop_fresh is None:
-                self._log_skip(pending.worker_name, "status-pending", {})
+                self._log_status_skip(pending.worker_name)
                 continue
             try:
                 fresh_command = self._fresh_action_command(
@@ -2754,7 +2806,7 @@ class OrchestratorCore:
                 continue
             resume_fresh = self._fresh_action_status(container)
             if resume_fresh is None:
-                self._log_skip(pending.worker_name, "status-pending", {})
+                self._log_status_skip(pending.worker_name)
                 continue
             try:
                 fresh_command = self._fresh_action_command(
@@ -2945,7 +2997,7 @@ class OrchestratorCore:
         # A hung read postpones only this Drain to a later cycle.
         fresh = self._fresh_action_status(victim_container)
         if fresh is None:
-            self._log_skip(drain.victim, "status-pending", {})
+            self._log_status_skip(drain.victim)
             return "waiting"
         if drain.kind != "limit":
             successor_matches = grouped.get(drain.successor, [])
@@ -2955,7 +3007,7 @@ class OrchestratorCore:
                     successor_container
                 )
                 if fresh_successor is None:
-                    self._log_skip(drain.successor, "status-pending", {})
+                    self._log_status_skip(drain.successor)
                     return "waiting"
         status = fresh
         if status is None:
@@ -3153,7 +3205,8 @@ class OrchestratorCore:
             if callable(starter):
                 try:
                     read_id = starter(container.container_id)
-                except Exception:
+                except Exception as exc:
+                    self._read_failed(worker_name, STATUS_READ, exc)
                     return
                 self._status_reads_in_flight[worker_name] = _GateReadInFlight(
                     read_id=read_id,
@@ -3185,7 +3238,8 @@ class OrchestratorCore:
         if callable(starter_off):
             try:
                 read_id = starter_off(container.container_id)
-            except Exception:
+            except Exception as exc:
+                self._read_failed(worker_name, OFFLINE_READ, exc)
                 return
             self._offline_reads_in_flight[worker_name] = _GateReadInFlight(
                 read_id=read_id,
@@ -3238,8 +3292,9 @@ class OrchestratorCore:
                     else:
                         try:
                             result = poller(flight.read_id)
-                        except Exception:
+                        except Exception as exc:
                             self._status_reads_in_flight.pop(worker_name, None)
+                            self._read_failed(worker_name, STATUS_READ, exc)
                             return
                         if result is None:
                             elapsed = (now - flight.started_at).total_seconds()
@@ -3251,6 +3306,7 @@ class OrchestratorCore:
                             container.container_id
                         )
                         self._status_reads_in_flight.pop(worker_name, None)
+                        self._read_failures.succeeded(worker_name, STATUS_READ)
                         return
             thread_flight = self._status_threads.get(worker_name)
             if thread_flight is not None:
@@ -3265,12 +3321,14 @@ class OrchestratorCore:
                 error = thread_flight.error
                 result_t = thread_flight.result
                 self._status_threads.pop(worker_name, None)
-                if error is not None or result_t is None:
+                if error is not None:
+                    self._read_failed(worker_name, STATUS_READ, error)
                     return
                 if not isinstance(result_t, WorkerStatus):
                     return
                 self._gate_status[worker_name] = result_t
                 self._gate_status_container[worker_name] = container.container_id
+                self._read_failures.succeeded(worker_name, STATUS_READ)
             return
         flight_o = self._offline_reads_in_flight.get(worker_name)
         if flight_o is not None:
@@ -3283,8 +3341,9 @@ class OrchestratorCore:
                 else:
                     try:
                         result_o = poller_o(flight_o.read_id)
-                    except Exception:
+                    except Exception as exc:
                         self._offline_reads_in_flight.pop(worker_name, None)
+                        self._read_failed(worker_name, OFFLINE_READ, exc)
                         return
                     if result_o is None:
                         elapsed = (now - flight_o.started_at).total_seconds()
@@ -3293,14 +3352,16 @@ class OrchestratorCore:
                         return
                     try:
                         items = tuple(result_o)
-                    except TypeError:
+                    except TypeError as exc:
                         self._offline_reads_in_flight.pop(worker_name, None)
+                        self._read_failed(worker_name, OFFLINE_READ, exc)
                         return
                     self._gate_offline[worker_name] = items
                     self._gate_offline_container[worker_name] = (
                         container.container_id
                     )
                     self._offline_reads_in_flight.pop(worker_name, None)
+                    self._read_failures.succeeded(worker_name, OFFLINE_READ)
                     return
         thread_off = self._offline_threads.get(worker_name)
         if thread_off is not None:
@@ -3315,14 +3376,19 @@ class OrchestratorCore:
             error_o = thread_off.error
             result_to = thread_off.result
             self._offline_threads.pop(worker_name, None)
-            if error_o is not None or result_to is None:
+            if error_o is not None:
+                self._read_failed(worker_name, OFFLINE_READ, error_o)
+                return
+            if result_to is None:
                 return
             try:
                 items_o = tuple(result_to)
-            except TypeError:
+            except TypeError as exc:
+                self._read_failed(worker_name, OFFLINE_READ, exc)
                 return
             self._gate_offline[worker_name] = items_o
             self._gate_offline_container[worker_name] = container.container_id
+            self._read_failures.succeeded(worker_name, OFFLINE_READ)
 
     def _pump_gate_reads(self) -> None:
         """Start and collect background gate reads without blocking."""
@@ -3463,7 +3529,7 @@ class OrchestratorCore:
                 continue
             fresh = self._fresh_action_status(container)
             if fresh is None:
-                self._log_skip(worker_name, "status-pending", {})
+                self._log_status_skip(worker_name)
                 continue
             status = fresh
             if status is None:
@@ -3768,7 +3834,7 @@ class OrchestratorCore:
         should_resume = False
         successor_fresh = self._fresh_action_status(successor)
         if successor_fresh is None:
-            self._log_skip(successor.worker_name, "status-pending", {})
+            self._log_status_skip(successor.worker_name)
             successor_status = None
         else:
             successor_status = successor_fresh
@@ -3850,7 +3916,7 @@ class OrchestratorCore:
             successor_matches = grouped.get(successor, [])
             if len(successor_matches) == 1:
                 if self._fresh_action_status(successor_matches[0]) is None:
-                    self._log_skip(successor, "status-pending", {})
+                    self._log_status_skip(successor)
                     continue
             need = uncovered.get(successor)
             if need is None or len(need) == 0:
@@ -3873,7 +3939,7 @@ class OrchestratorCore:
                 victim_matches = grouped.get(victim_name, [])
                 if len(victim_matches) == 1:
                     if self._fresh_action_status(victim_matches[0]) is None:
-                        self._log_skip(victim_name, "status-pending", {})
+                        self._log_status_skip(victim_name)
                         continue
                 if len(victim_matches) != 1:
                     continue
@@ -3966,7 +4032,7 @@ class OrchestratorCore:
             return False
         if status is None:
             # Hung read postpones the limit decision; never guess idle.
-            self._log_skip(container.worker_name, "status-pending", {})
+            self._log_status_skip(container.worker_name)
             return False
         if status.has_attempt:
             return False
@@ -4250,24 +4316,10 @@ class OrchestratorCore:
                     checked_at=now,
                     reason="unsupported",
                 )
+                self._read_failures.succeeded(worker_name, ONLINE_QUEUE_READ)
                 continue
-            except QueueUnavailableError as exc:
-                self._queue_cache[worker_name] = _QueueEntry(
-                    items=None,
-                    complete=True,
-                    read_at=None,
-                    checked_at=now,
-                    reason=_queue_unavailable_reason(exc),
-                )
-                continue
-            except Exception:
-                self._queue_cache[worker_name] = _QueueEntry(
-                    items=None,
-                    complete=True,
-                    read_at=None,
-                    checked_at=now,
-                    reason="unknown",
-                )
+            except Exception as exc:
+                self._queue_read_failed(worker_name, now, exc)
                 continue
             self._queue_reads_in_flight[worker_name] = _QueueReadInFlight(
                 read_id=read_id,
@@ -4292,25 +4344,10 @@ class OrchestratorCore:
                 reason="unsupported",
             )
             del self._queue_reads_in_flight[worker_name]
+            self._read_failures.succeeded(worker_name, ONLINE_QUEUE_READ)
             return
-        except QueueUnavailableError as exc:
-            self._queue_cache[worker_name] = _QueueEntry(
-                items=None,
-                complete=True,
-                read_at=None,
-                checked_at=now,
-                reason=_queue_unavailable_reason(exc),
-            )
-            del self._queue_reads_in_flight[worker_name]
-            return
-        except Exception:
-            self._queue_cache[worker_name] = _QueueEntry(
-                items=None,
-                complete=True,
-                read_at=None,
-                checked_at=now,
-                reason="unknown",
-            )
+        except Exception as exc:
+            self._queue_read_failed(worker_name, now, exc)
             del self._queue_reads_in_flight[worker_name]
             return
         if reading is None:
@@ -4333,6 +4370,35 @@ class OrchestratorCore:
             reason=None,
         )
         del self._queue_reads_in_flight[worker_name]
+        self._read_failures.succeeded(worker_name, ONLINE_QUEUE_READ)
+
+    def _queue_read_failed(
+        self,
+        worker_name: str,
+        now: datetime,
+        exc: Exception,
+        kind: str = ONLINE_QUEUE_READ,
+    ) -> tuple[str, str]:
+        """Cache an unknown Queue Count for a failed read of `kind`.
+
+        A `QueueUnavailableError` keeps its own reason code; anything else
+        is `unknown`. The cause goes to the process log either way. Returns
+        the reason code and the cause.
+        """
+        reason = (
+            _queue_unavailable_reason(exc)
+            if isinstance(exc, QueueUnavailableError)
+            else "unknown"
+        )
+        self._queue_cache[worker_name] = _QueueEntry(
+            items=None,
+            complete=True,
+            read_at=None,
+            checked_at=now,
+            reason=reason,
+        )
+        cause = self._read_failed(worker_name, kind, exc)
+        return reason, cause
 
     def _log_probe(
         self,
@@ -4374,45 +4440,11 @@ class OrchestratorCore:
                 reason={"container_id": container_id, "error": "unsupported"},
                 outcome="unsupported",
             )
+            self._read_failures.succeeded(worker_name, PROBE)
             self._probe_in_flight = None
             return
-        except QueueUnavailableError as exc:
-            raw = _queue_unavailable_reason(exc)
-            self._queue_cache[worker_name] = _QueueEntry(
-                items=None,
-                complete=True,
-                read_at=None,
-                checked_at=now,
-                reason=raw,
-            )
-            self._log_probe(
-                worker_name=worker_name,
-                reason={
-                    "container_id": container_id,
-                    "error": "unavailable",
-                    "reason": raw,
-                },
-                outcome="unavailable",
-            )
-            self._probe_in_flight = None
-            return
-        except Exception:
-            self._queue_cache[worker_name] = _QueueEntry(
-                items=None,
-                complete=True,
-                read_at=None,
-                checked_at=now,
-                reason="unknown",
-            )
-            self._log_probe(
-                worker_name=worker_name,
-                reason={
-                    "container_id": container_id,
-                    "error": "unavailable",
-                    "reason": "unknown",
-                },
-                outcome="unavailable",
-            )
+        except Exception as exc:
+            self._probe_failed(worker_name, container_id, now, exc)
             self._probe_in_flight = None
             return
         if reading is None:
@@ -4433,7 +4465,24 @@ class OrchestratorCore:
             },
             outcome="counted",
         )
+        self._read_failures.succeeded(worker_name, PROBE)
         self._probe_in_flight = None
+
+    def _probe_failed(
+        self, worker_name: str, container_id: str, now: datetime, exc: Exception
+    ) -> None:
+        """Log one failed Probe with its cause as the entry's `detail`."""
+        reason, cause = self._queue_read_failed(worker_name, now, exc, PROBE)
+        self._log_probe(
+            worker_name=worker_name,
+            reason={
+                "container_id": container_id,
+                "error": "unavailable",
+                "reason": reason,
+                "detail": cap_detail(cause),
+            },
+            outcome="unavailable",
+        )
 
     def _pump_probes(self, now: datetime) -> None:
         """Poll the Probe lane, then start the next round-robin Probe.
@@ -4507,46 +4556,13 @@ class OrchestratorCore:
                     },
                     outcome="unsupported",
                 )
+                self._read_failures.succeeded(worker_name, PROBE)
                 self._probe_last_start[worker_name] = now
                 self._probe_cursor = worker_name
                 return
-            except QueueUnavailableError as exc:
-                raw = _queue_unavailable_reason(exc)
-                self._queue_cache[worker_name] = _QueueEntry(
-                    items=None,
-                    complete=True,
-                    read_at=None,
-                    checked_at=now,
-                    reason=raw,
-                )
-                self._log_probe(
-                    worker_name=worker_name,
-                    reason={
-                        "container_id": container.container_id,
-                        "error": "unavailable",
-                        "reason": raw,
-                    },
-                    outcome="unavailable",
-                )
-                self._probe_last_start[worker_name] = now
-                self._probe_cursor = worker_name
-                return
-            except Exception:
-                self._queue_cache[worker_name] = _QueueEntry(
-                    items=None,
-                    complete=True,
-                    read_at=None,
-                    checked_at=now,
-                    reason="unknown",
-                )
-                self._log_probe(
-                    worker_name=worker_name,
-                    reason={
-                        "container_id": container.container_id,
-                        "error": "unavailable",
-                        "reason": "unknown",
-                    },
-                    outcome="unavailable",
+            except Exception as exc:
+                self._probe_failed(
+                    worker_name, container.container_id, now, exc
                 )
                 self._probe_last_start[worker_name] = now
                 self._probe_cursor = worker_name

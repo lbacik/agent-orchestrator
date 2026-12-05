@@ -1,4 +1,5 @@
 import argparse
+import logging
 from pathlib import Path
 
 import uvicorn
@@ -19,6 +20,11 @@ def main() -> None:
         help="docker binary (default: AGENTFLEET_DOCKER env or 'docker')",
     )
     args = parser.parse_args()
+    # One process log for every module logger, on the container's stderr.
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
     # Import here so --help stays fast and unit imports stay light.
     from agent_orchestrator.app import create_app, create_real_core
