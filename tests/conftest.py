@@ -127,6 +127,10 @@ class StubWorker:
     The Worker carries the discovery labels and the volume layout the
     Offline Read expects, and is removed with :meth:`remove`.
 
+    With ``started=False`` it is an Unstarted Worker, like harness ``setup``
+    with ``started: false``: the container is created, never run, and its
+    volume records the capabilities but no Target Repository.
+
     Setup never leaks: when any step after ``docker volume create`` fails
     or is interrupted, the container and volume are removed before the
     error propagates.
@@ -145,6 +149,7 @@ class StubWorker:
         backend: str = "coding-agent",
         repository: str = STUB_REPOSITORY,
         command: Sequence[str] = ("sleep", "infinity"),
+        started: bool = True,
     ) -> None:
         suffix = uuid.uuid4().hex[:10]
         self.worker_name = (
@@ -167,8 +172,7 @@ class StubWorker:
             run = subprocess.run(
                 [
                     "docker",
-                    "run",
-                    "-d",
+                    *(["run", "-d"] if started else ["create"]),
                     "--name",
                     self.name,
                     "--volume",
@@ -196,8 +200,10 @@ class StubWorker:
             self.container_id = run.stdout.strip()
             # The Offline Read runs without the environment, so the repository
             # and capabilities live on the volume like the harness writes them.
-            # Eligible issues are seeded closed, so no Claim takes an issue.
-            config = {"repository": repository, "capabilities": list(capabilities)}
+            # An Unstarted Worker's engine never ran to record its repository.
+            config: dict[str, object] = {"capabilities": list(capabilities)}
+            if started:
+                config["repository"] = repository
             script = (
                 "import json, os\n"
                 "def put(name, doc):\n"
@@ -207,15 +213,38 @@ class StubWorker:
                 f"put('agent-operator-contract.config.json', {config!r})\n"
             )
             if eligible:
-                state = {
-                    "intake": "closed",
+                state: dict[str, object] = {
                     "issues": {
                         str(n): {"eligible": True, "title": f"#{n}"} for n in eligible
                     },
                 }
+                if started:
+                    # Seeded closed, so no Claim takes an issue. An Unstarted
+                    # Worker keeps its Intake open: it never runs to claim.
+                    state["intake"] = "closed"
                 script += f"put('agent-operator-contract.json', {state!r})\n"
+            if started:
+                writer = ["exec", "-i", "--user", "agent", self.name, "python3", "-"]
+            else:
+                # A throwaway container of the image writes the volume, as
+                # the harness does, so the Worker itself is never started.
+                writer = [
+                    "run",
+                    "--rm",
+                    "-i",
+                    "--network",
+                    "none",
+                    "--user",
+                    "agent",
+                    "--volume",
+                    f"{self.volume}:/data",
+                    "--entrypoint",
+                    "python3",
+                    image,
+                    "-",
+                ]
             written = subprocess.run(
-                ["docker", "exec", "-i", "--user", "agent", self.name, "python3", "-"],
+                ["docker", *writer],
                 input=script,
                 capture_output=True,
                 text=True,
@@ -276,6 +305,7 @@ def stub_worker() -> Generator[StubWorkerFactory, None, None]:
         backend: str = "coding-agent",
         repository: str = STUB_REPOSITORY,
         command: Sequence[str] = ("sleep", "infinity"),
+        started: bool = True,
     ) -> StubWorker:
         worker = StubWorker(
             image,
@@ -285,6 +315,7 @@ def stub_worker() -> Generator[StubWorkerFactory, None, None]:
             backend=backend,
             repository=repository,
             command=command,
+            started=started,
         )
         workers.append(worker)
         return worker

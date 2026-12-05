@@ -127,6 +127,84 @@ def test_offline_status_for_stopped_worker(
     assert status.has_attempt is False
 
 
+def _offline_status(
+    monkeypatch: pytest.MonkeyPatch, reply: contract_client.ExecResult
+) -> None:
+    """Serve `status` offline for any stopped Worker."""
+
+    def _fake_offline(
+        docker: str,
+        target: contract_client.OfflineTarget,
+        argv: list[str],
+        timeout: float = 10.0,
+    ) -> contract_client.ExecResult:
+        assert argv == ["status"]
+        return reply
+
+    monkeypatch.setattr(
+        contract_client,
+        "inspect_offline_target",
+        lambda docker, instance, timeout=10.0: contract_client.OfflineTarget(
+            image="img", mounts=(), exec_user="agent"
+        ),
+    )
+    monkeypatch.setattr(contract_client, "invoke_offline", _fake_offline)
+
+
+def test_offline_status_of_unstarted_worker_has_a_clear_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An Unstarted Worker's offline status is read, never a read failure.
+
+    It names no Target Repository: open Intake, no Attempt and nothing
+    retained, with the repository unknown (empty), never a null.
+    """
+    host = _host_with_instance(
+        monkeypatch, make_instance("fresh", "cid-fresh", state="created")
+    )
+    _offline_status(monkeypatch, exec_result_from_fixture("offline-status-unstarted"))
+
+    status = host.read_status("cid-fresh")
+
+    assert status.intake == "open"
+    assert status.instance_state == "stopped"
+    assert status.has_attempt is False
+    assert status.has_retained_attempt is False
+    assert status.pending_stop is None
+    assert status.recent_commands == ()
+    assert status.repository == ""
+
+
+def _with_null_repository(fixture: str) -> contract_client.ExecResult:
+    """A status fixture whose `identity.repository` is null."""
+    doc = documents.load_fixture(fixture)
+    envelope = json.loads(doc["stdout"])
+    envelope["result"]["identity"]["repository"] = None
+    return contract_client.ExecResult(
+        exit_code=0, stdout=(json.dumps(envelope) + "\n").encode(), stderr=b""
+    )
+
+
+def test_online_status_without_repository_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Online, `repository: null` stays invalid: only offline may omit it."""
+    host = _host_with_instance(
+        monkeypatch, make_instance("alpha", "cid-alpha", state="running")
+    )
+    broken = _with_null_repository("status-idle")
+    monkeypatch.setattr(
+        contract_client,
+        "invoke",
+        lambda docker, instance, argv, timeout=10.0: broken,
+    )
+
+    with pytest.raises(HostError) as excinfo:
+        host.read_status("cid-alpha")
+
+    assert excinfo.value.outcome == "unavailable"
+
+
 def test_read_command_by_request_id_online(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

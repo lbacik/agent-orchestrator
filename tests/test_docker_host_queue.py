@@ -1,4 +1,4 @@
-"""Docker Host Queue Counts on contract 1.3: `queue list` online and the Probe."""
+"""Docker Host Queue Counts on contract 1.4: `queue list` online and the Probe."""
 
 from __future__ import annotations
 
@@ -32,19 +32,29 @@ from tests.conftest import (
 REPO = "example-owner/example-repo"
 
 
-def _identity(capabilities: list[str], *, mode: str = "online") -> contract_client.ExecResult:
-    """Build an `identity` reply advertising the given capabilities."""
+def _identity(
+    capabilities: list[str],
+    *,
+    mode: str = "online",
+    repository: str | None = REPO,
+) -> contract_client.ExecResult:
+    """Build an `identity` reply advertising the given capabilities.
+
+    ``repository=None`` is an Unstarted Worker's offline answer (contract 1.4).
+    """
     doc = {
-        "contract": "1.3",
+        "contract": "1.4",
         "ok": True,
         "result": {
             "agent_version": "0.9.0",
             "backend": "coding-agent",
             "capabilities": capabilities,
-            "contract": {"major": 1, "minor": 3},
+            "contract": {"major": 1, "minor": 4},
             "mode": mode,
-            "process_started_at": "2026-11-06T08:00:00Z",
-            "repository": REPO,
+            "process_started_at": (
+                None if mode == "offline" else "2026-11-06T08:00:00Z"
+            ),
+            "repository": repository,
         },
     }
     return contract_client.ExecResult(
@@ -56,6 +66,8 @@ def _online(
     monkeypatch: pytest.MonkeyPatch,
     capabilities: list[str],
     queue_reply: contract_client.ExecResult,
+    *,
+    repository: str | None = REPO,
 ) -> list[list[str]]:
     """Serve `identity` and `queue list` online; return the argv sent."""
     mock_discovery(monkeypatch, make_instance("alpha", "cid-alpha", state="running"))
@@ -70,7 +82,7 @@ def _online(
     ) -> contract_client.ExecResult:
         sent.append(list(argv))
         if argv == ["identity"]:
-            return _identity(capabilities)
+            return _identity(capabilities, repository=repository)
         return queue_reply
 
     monkeypatch.setattr(contract_client, "invoke", _fake_invoke)
@@ -182,16 +194,26 @@ def test_invalid_queue_list_result_is_unavailable(
         host.read_queue("cid-alpha")
 
 
-def _reply_for(repository: str) -> contract_client.ExecResult:
-    """A one-item `queue list` reply naming the given repository."""
+def _reply_for(*repositories: str) -> contract_client.ExecResult:
+    """A `queue list` reply with one item per given repository, numbered 3 up."""
     doc = {
-        "contract": "1.3",
+        "contract": "1.4",
         "ok": True,
         "result": {
             "complete": True,
-            "count": {"basis": "measured", "unit": "count", "value": 1},
+            "count": {
+                "basis": "measured",
+                "unit": "count",
+                "value": len(repositories),
+            },
             "items": [
-                {"kind": "issue", "lane": "sweep", "number": 3, "repository": repository}
+                {
+                    "kind": "issue",
+                    "lane": "sweep",
+                    "number": 3 + index,
+                    "repository": repository,
+                }
+                for index, repository in enumerate(repositories)
             ],
             "observed_at": "2026-11-06T09:12:03Z",
         },
@@ -222,6 +244,21 @@ def test_item_repository_is_compared_case_insensitively(
     reading = host.read_queue("cid-alpha")
 
     assert _keys(reading) == [f"{REPO}#3"]
+
+
+def test_online_identity_without_repository_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Online, an `identity` naming no repository stays invalid."""
+    sent = _online(
+        monkeypatch, ["queue"], exec_result_from_fixture("queue-list"), repository=None
+    )
+    host = DockerContractHost(docker="docker")
+
+    with pytest.raises(QueueUnavailableError):
+        host.read_queue("cid-alpha")
+
+    assert sent == [["identity"]]
 
 
 def test_queue_list_on_stopped_worker_is_unavailable(
@@ -346,6 +383,13 @@ class _FakeDocker:
             json.dumps({"stdout": doc["stdout"], "exit_code": doc["exit_code"]})
         )
 
+    def answer_with(self, result: contract_client.ExecResult) -> None:
+        self.reply.write_text(
+            json.dumps(
+                {"stdout": result.stdout.decode(), "exit_code": result.exit_code}
+            )
+        )
+
     def hold(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Keep every `docker run` running until ``let_go``."""
         monkeypatch.setenv("FAKE_DOCKER_RELEASE", str(self.release))
@@ -373,8 +417,13 @@ def _probe_target() -> contract_client.ProbeTarget:
 def _stopped(
     monkeypatch: pytest.MonkeyPatch,
     capabilities: list[str],
+    *,
+    repository: str | None = REPO,
 ) -> list[list[str]]:
-    """A stopped Worker whose Offline Read `identity` advertises capabilities."""
+    """A stopped Worker whose Offline Read `identity` advertises capabilities.
+
+    ``repository=None`` makes it an Unstarted Worker.
+    """
     mock_discovery(monkeypatch, make_instance("alpha", "cid-alpha", state="exited"))
     offline: list[list[str]] = []
 
@@ -386,7 +435,7 @@ def _stopped(
         context: str | None = None,
     ) -> contract_client.ExecResult:
         offline.append(list(argv))
-        return _identity(capabilities, mode="offline")
+        return _identity(capabilities, mode="offline", repository=repository)
 
     monkeypatch.setattr(
         contract_client,
@@ -496,6 +545,86 @@ def test_stopped_worker_without_queue_capability_is_never_probed(
     assert docker.calls() == []
 
 
+def test_unstarted_worker_advertising_queue_is_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Unstarted Worker is probed like any stopped Worker (contract 1.4)."""
+    docker = _FakeDocker(tmp_path, monkeypatch)
+    offline = _stopped(monkeypatch, ["queue"], repository=None)
+    host = DockerContractHost(docker=str(docker.path))
+
+    reading = _poll_until_done(host, host.start_probe("cid-alpha"))
+
+    assert _keys(reading) == [f"{REPO}#42", f"{REPO}#57"]
+    assert reading.complete is True
+    assert offline == [["identity"]]
+
+
+def test_unstarted_worker_offline_identity_fixture_is_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The contract's `offline-identity-unstarted` reply is no read failure."""
+    docker = _FakeDocker(tmp_path, monkeypatch)
+    _stopped(monkeypatch, ["queue"])
+    monkeypatch.setattr(
+        contract_client,
+        "invoke_offline",
+        lambda docker, target, argv, timeout=10.0, context=None: (
+            exec_result_from_fixture("offline-identity-unstarted")
+        ),
+    )
+    host = DockerContractHost(docker=str(docker.path))
+
+    reading = _poll_until_done(host, host.start_probe("cid-alpha"))
+
+    assert len(reading.items) == 2
+
+
+def test_unstarted_worker_without_queue_capability_is_never_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Unstarted Worker not advertising `queue` is still unsupported."""
+    docker = _FakeDocker(tmp_path, monkeypatch)
+    _stopped(monkeypatch, ["stop-after"], repository=None)
+    host = DockerContractHost(docker=str(docker.path))
+
+    with pytest.raises(QueueUnsupportedError):
+        host.start_probe("cid-alpha")
+
+    assert docker.calls() == []
+
+
+def test_unstarted_worker_probe_keeps_every_repository_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no Target Repository known, no item is foreign (spec 7.7).
+
+    Items keep the repository spelling the Probe reported.
+    """
+    docker = _FakeDocker(tmp_path, monkeypatch)
+    docker.answer_with(_reply_for("Owner-A/Repo", "owner-b/other"))
+    _stopped(monkeypatch, ["queue"], repository=None)
+    host = DockerContractHost(docker=str(docker.path))
+
+    reading = _poll_until_done(host, host.start_probe("cid-alpha"))
+
+    assert _keys(reading) == ["Owner-A/Repo#3", "owner-b/other#4"]
+
+
+def test_probe_item_outside_a_known_target_repository_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Worker with a known Target Repository keeps the foreign-item check."""
+    docker = _FakeDocker(tmp_path, monkeypatch)
+    docker.answer_with(_reply_for(REPO, "someone-else/other-repo"))
+    _stopped(monkeypatch, ["queue"])
+    host = DockerContractHost(docker=str(docker.path))
+
+    probe_id = host.start_probe("cid-alpha")
+    with pytest.raises(QueueUnavailableError):
+        _poll_until_done(host, probe_id)
+
+
 def test_running_worker_is_never_probed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -601,7 +730,7 @@ def test_polling_an_unknown_probe_is_unavailable() -> None:
         host.poll_probe("probe-unknown")
 
 
-# --- Live Docker against contract 1.3 stub producers ----------------------
+# --- Live Docker against contract 1.4 stub producers ----------------------
 
 
 @pytest.mark.docker
@@ -649,3 +778,36 @@ def test_docker_worker_without_queue_capability_is_unsupported(
     worker.stop()
     with pytest.raises(QueueUnsupportedError):
         host.start_probe(worker.container_id)
+
+
+@pytest.mark.docker
+def test_docker_unstarted_worker_is_read_offline_and_probed(
+    stub_image: str, stub_worker: StubWorkerFactory
+) -> None:
+    """A Worker created but never started: Gate clear, probed (contract 1.4)."""
+    worker = stub_worker(
+        stub_image,
+        capabilities=["queue"],
+        eligible=[7, 9],
+        backend="stub",
+        command=(),
+        started=False,
+    )
+    host = DockerContractHost(docker="docker")
+    states = {row.container_id: row.docker_state for row in host.discover()}
+    assert states[worker.container_id] == "stopped"
+
+    status = host.read_status(worker.container_id)
+    assert status.intake == "open"
+    assert status.has_attempt is False
+    assert status.has_retained_attempt is False
+    assert status.repository == ""
+
+    probed = _poll_until_done(
+        host, host.start_probe(worker.container_id), deadline=60.0
+    )
+    assert _keys(probed) == [f"{REPO}#7", f"{REPO}#9"]
+    assert probed.complete is True
+    # Neither read started the Worker itself.
+    states = {row.container_id: row.docker_state for row in host.discover()}
+    assert states[worker.container_id] == "stopped"

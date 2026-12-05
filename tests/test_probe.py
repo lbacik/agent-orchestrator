@@ -276,3 +276,27 @@ def test_unsupported_stopped_worker_probe_logs_unsupported() -> None:
     probes = [e for e in core.operation_entries() if e.action == "probe"]
     assert len(probes) == 1
     assert probes[0].outcome == "unsupported"
+
+
+def test_same_item_in_another_repository_case_counts_once() -> None:
+    """`Owner/Repo#1` and `owner/repo#1` are one Demand item across Workers."""
+    host = FakeHost([stopped_container("alpha"), stopped_container("beta")])
+    host.set_queue_items("alpha", [QueueItem("Owner/Repo", 1)])
+    host.set_queue_items("beta", [QueueItem("owner/repo", 1)])
+    core, _current = make_core(host, utc())
+    core.set_selected("alpha", True)
+    core.set_selected("beta", True)
+    core.set_priority("alpha", 90)
+    core.set_priority("beta", 10)
+
+    core.cycle()
+    core.cycle()
+    core.cycle()
+    core.cycle()
+
+    rows = {row.worker_name: row for row in core.worker_rows()}
+    assert rows["alpha"].queue_count == 1
+    assert rows["beta"].queue_count == 1
+    assert core.demand_count == 1
+    assert rows["alpha"].queue_uncovered == 1
+    assert rows["beta"].queue_uncovered == 0
