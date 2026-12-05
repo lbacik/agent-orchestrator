@@ -267,8 +267,8 @@ class OrchestratorCore:
         # Fresh action statuses read in the current cycle, by Worker name,
         # with the container each was read from. One background read serves
         # every caller of its cycle (a Drain is decided and sent on the same
-        # read). The cycle start, a Docker start or stop (_invalidate_gate)
-        # and a contract stop or resume (_send_intake_command) drop them.
+        # read). The cycle start, a Docker start or stop (_send_docker) and a
+        # contract stop or resume (_send_intake_command) drop them.
         self._cycle_action_statuses: dict[str, tuple[str, WorkerStatus]] = {}
         self._action_command_reads_in_flight: dict[str, _ActionCommandInFlight] = {}
         self._action_command_threads: dict[str, _ActionCommandThreadInFlight] = {}
@@ -1027,7 +1027,7 @@ class OrchestratorCore:
                 )
                 continue
             try:
-                self._host.start(container.container_id)
+                self._send_docker("start", worker_name, container.container_id)
             except HostError as exc:
                 message = str(exc) if str(exc) else exc.outcome
                 start_exit_code: int | None = getattr(exc, "exit_code", None)
@@ -1109,7 +1109,9 @@ class OrchestratorCore:
                                 outcome="failed",
                             )
                         try:
-                            self._host.stop(container.container_id)
+                            self._send_docker(
+                                "stop", worker_name, container.container_id
+                            )
                         except Exception:
                             pass
                         else:
@@ -1582,6 +1584,24 @@ class OrchestratorCore:
                 status,
             )
         return status
+
+    def _send_docker(
+        self,
+        action: Literal["start", "stop"],
+        worker_name: str,
+        container_id: str,
+    ) -> None:
+        """Run ``docker start`` or ``docker stop`` on one Worker.
+
+        Like a contract command, it drops this cycle's fresh status of the
+        Worker first, whether it lands or not: a failed or ambiguous Docker
+        call may still have changed the container.
+        """
+        self._cycle_action_statuses.pop(worker_name, None)
+        if action == "start":
+            self._host.start(container_id)
+        else:
+            self._host.stop(container_id)
 
     def _send_intake_command(
         self,
@@ -3456,7 +3476,7 @@ class OrchestratorCore:
         candidates.sort(key=lambda item: (item[0], item[1]))
         _, victim_name, victim = candidates[0]
         try:
-            self._host.stop(victim.container_id)
+            self._send_docker("stop", victim_name, victim.container_id)
         except HostError as exc:
             self._log_run(
                 worker_name=victim_name,
@@ -3539,7 +3559,7 @@ class OrchestratorCore:
                     self._drain_pop(drain)
                 return
             try:
-                self._host.stop(victim_only.container_id)
+                self._send_docker("stop", drain.victim, victim_only.container_id)
             except HostError as exc:
                 self._log_rotation(
                     operation_id=drain.operation_id,
@@ -3630,7 +3650,7 @@ class OrchestratorCore:
                 self._drain_pop(drain)
             return
         try:
-            self._host.stop(victim.container_id)
+            self._send_docker("stop", drain.victim, victim.container_id)
         except HostError as exc:
             self._log_rotation(
                 operation_id=drain.operation_id,
@@ -3695,7 +3715,7 @@ class OrchestratorCore:
             self._drain_pop(drain)
             return
         try:
-            self._host.start(successor.container_id)
+            self._send_docker("start", drain.successor, successor.container_id)
         except HostError as exc:
             self._log_rotation(
                 operation_id=drain.operation_id,

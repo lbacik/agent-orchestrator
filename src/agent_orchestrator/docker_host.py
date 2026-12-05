@@ -948,9 +948,14 @@ class DockerContractHost:
     def _queue_instance(
         self, container_id: str, *, fresh: bool = False
     ) -> contract_client.Instance:
-        """Resolve one Worker for a queue read; failures are unavailable."""
+        """Resolve one Worker for a queue read; failures are unavailable.
+
+        ``fresh`` skips the last discovery's cached state.
+        """
         try:
-            return self._resolve_instance(container_id, fresh=fresh)
+            if fresh:
+                return self._rediscover_instance(container_id)
+            return self._resolve_instance(container_id)
         except HostError as exc:
             raise QueueUnavailableError(
                 str(exc), reason=_reason_for_failure(exc)
@@ -996,15 +1001,14 @@ class DockerContractHost:
             pass
 
     def _resolve_instance(
-        self, container_id: str, *, fresh: bool = False
+        self, container_id: str
     ) -> contract_client.Instance:
         """Find one Fleet member by container id, or raise a domain outcome.
 
         Reuses the cycle's discovery result so gate refreshes never run a
-        second discovery per Worker; only a cache miss, or ``fresh``,
-        rediscovers.
+        second discovery per Worker; only a cache miss rediscovers.
         """
-        cached = None if fresh else self._fleet_by_id.get(container_id)
+        cached = self._fleet_by_id.get(container_id)
         if cached is not None:
             if cached.contract != str(CONTRACT_MAJOR):
                 raise HostError(
@@ -1015,6 +1019,12 @@ class DockerContractHost:
                     exit_code=3,
                 )
             return cached
+        return self._rediscover_instance(container_id)
+
+    def _rediscover_instance(
+        self, container_id: str
+    ) -> contract_client.Instance:
+        """Find one Fleet member through a fresh discovery, refreshing the cache."""
         try:
             fleet = contract_client.discover(self._docker, timeout=self._timeout)
         except Exception as exc:

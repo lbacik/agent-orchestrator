@@ -39,6 +39,12 @@ class _GateReadRecord:
 
     worker_name: str
     container_id: str
+
+
+@dataclass
+class _StatusReadRecord(_GateReadRecord):
+    """One started status read, with the discovery count when it started."""
+
     discover_calls_at_start: int = 0
 
 
@@ -110,7 +116,7 @@ class FakeHost:
         self.hold_queue_reads: bool = False
         self._hung_queues: set[str] = set()
         self._status_read_seq: int = 0
-        self._active_status_reads: dict[str, _GateReadRecord] = {}
+        self._active_status_reads: dict[str, _StatusReadRecord] = {}
         self.hold_status_reads: bool = False
         # A real background read takes wall time, so it is never done in the
         # cycle that starts it; set this to finish status reads only after
@@ -433,7 +439,7 @@ class FakeHost:
         self.call_order.append(("status", container_id))
         self._status_read_seq += 1
         read_id = f"sread-{self._status_read_seq}"
-        self._active_status_reads[read_id] = _GateReadRecord(
+        self._active_status_reads[read_id] = _StatusReadRecord(
             worker_name=target.worker_name,
             container_id=container_id,
             discover_calls_at_start=self.discover_calls,
