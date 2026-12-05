@@ -264,6 +264,12 @@ class OrchestratorCore:
         self._offline_threads: dict[str, _GateThreadInFlight] = {}
         self._action_status_reads_in_flight: dict[str, _GateReadInFlight] = {}
         self._action_status_threads: dict[str, _GateThreadInFlight] = {}
+        # Fresh action statuses read in the current cycle, by Worker name,
+        # with the container each was read from. One background read serves
+        # every caller of its cycle (a Drain is decided and sent on the same
+        # read). The cycle start, a Docker start or stop (_invalidate_gate)
+        # and a contract stop or resume (_send_intake_command) drop them.
+        self._cycle_action_statuses: dict[str, tuple[str, WorkerStatus]] = {}
         self._action_command_reads_in_flight: dict[str, _ActionCommandInFlight] = {}
         self._action_command_threads: dict[str, _ActionCommandThreadInFlight] = {}
         self._drains: dict[str, _Drain] = {}
@@ -280,6 +286,7 @@ class OrchestratorCore:
         domain outcome (e.g. ``docker-unreadable``) is remembered; RUN must
         not act on a stale picture of the host.
         """
+        self._cycle_action_statuses.clear()
         try:
             containers = list(self._host.discover())
         except HostError as exc:
@@ -1335,6 +1342,7 @@ class OrchestratorCore:
         self._offline_threads.pop(worker_name, None)
         self._action_status_reads_in_flight.pop(worker_name, None)
         self._action_status_threads.pop(worker_name, None)
+        self._cycle_action_statuses.pop(worker_name, None)
         for request_id in list(self._action_command_reads_in_flight):
             flight = self._action_command_reads_in_flight[request_id]
             if flight.worker_name == worker_name:
@@ -1549,20 +1557,47 @@ class OrchestratorCore:
 
         Starts a background read when none is in flight, polls without
         blocking, and never falls back to a stale cached gate: a hung read
-        postpones only this action to a later cycle.
+        postpones only this action to a later cycle. A read that completes
+        serves every later caller of the same cycle, until the Worker is
+        mutated.
         """
         worker_name = container.worker_name
-        pending = self._poll_action_status_read(worker_name, container)
-        if pending is not None:
-            return pending
+        cached = self._cycle_action_statuses.get(worker_name)
+        if cached is not None:
+            cached_container_id, cached_status = cached
+            if cached_container_id == container.container_id:
+                return cached_status
+        status = self._poll_action_status_read(worker_name, container)
         # No completed in-flight: start a new read when none is running.
         if (
-            worker_name not in self._action_status_reads_in_flight
+            status is None
+            and worker_name not in self._action_status_reads_in_flight
             and worker_name not in self._action_status_threads
         ):
             self._start_action_status_read(worker_name, container)
-            return self._poll_action_status_read(worker_name, container)
-        return None
+            status = self._poll_action_status_read(worker_name, container)
+        if status is not None:
+            self._cycle_action_statuses[worker_name] = (
+                container.container_id,
+                status,
+            )
+        return status
+
+    def _send_intake_command(
+        self,
+        command: Literal["request_stop", "request_resume"],
+        worker_name: str,
+        container_id: str,
+        request_id: str,
+        expect_repo: str,
+    ) -> None:
+        """Send the contract `stop` or `resume` to one Worker.
+
+        The command changes the Worker's Intake, so this cycle's fresh
+        status of it is dropped first, whether the command lands or not.
+        """
+        self._cycle_action_statuses.pop(worker_name, None)
+        getattr(self._host, command)(container_id, request_id, expect_repo)
 
     def _start_action_command_read(
         self, worker_name: str, container_id: str, request_id: str
@@ -1763,8 +1798,7 @@ class OrchestratorCore:
                 self._log_skip(worker_name, "status-pending", {})
                 return False
         resume_id = self._new_orch_request_id()
-        request_resume = getattr(self._host, "request_resume", None)
-        if request_resume is None:
+        if getattr(self._host, "request_resume", None) is None:
             return False
         if resume_fresh is not None:
             expect_repo = self._repo_from_status(resume_fresh)
@@ -1784,7 +1818,9 @@ class OrchestratorCore:
             )
             return False
         try:
-            request_resume(container_id, resume_id, expect_repo)
+            self._send_intake_command(
+                "request_resume", worker_name, container_id, resume_id, expect_repo
+            )
         except HostError as exc:
             if exc.outcome == "rejected":
                 if resume_fresh is not None:
@@ -2383,9 +2419,10 @@ class OrchestratorCore:
                 operation_id_to_log,
                 now,
             )
-        request_stop = getattr(self._host, "request_stop")
         try:
-            request_stop(victim_container_id, request_id, expect_repo)
+            self._send_intake_command(
+                "request_stop", victim_name, victim_container_id, request_id, expect_repo
+            )
         except HostError as exc:
             self._log_rotation(
                 operation_id=operation_id_to_log,
@@ -2470,9 +2507,10 @@ class OrchestratorCore:
                 operation_id_to_log,
                 now,
             )
-        request_resume = getattr(self._host, "request_resume")
         try:
-            request_resume(container_id, request_id, expect_repo)
+            self._send_intake_command(
+                "request_resume", worker_name, container_id, request_id, expect_repo
+            )
         except HostError as exc:
             self._log_rotation(
                 operation_id=operation_id_to_log,
@@ -2554,8 +2592,7 @@ class OrchestratorCore:
                 # Pending command read: postpone this retry only.
                 self._log_skip(pending.worker_name, "command-pending", {})
                 continue
-            request_stop = getattr(self._host, "request_stop", None)
-            if request_stop is None:
+            if getattr(self._host, "request_stop", None) is None:
                 continue
             expect_repo = pending.expect_repo
             if not expect_repo:
@@ -2564,7 +2601,9 @@ class OrchestratorCore:
                     continue
                 expect_repo = resolved
             try:
-                request_stop(
+                self._send_intake_command(
+                    "request_stop",
+                    pending.worker_name,
                     container.container_id,
                     pending.request_id,
                     expect_repo,
@@ -2728,8 +2767,7 @@ class OrchestratorCore:
                 pass
             elif newest_id != pending.request_id:
                 continue
-            request_resume = getattr(self._host, "request_resume", None)
-            if request_resume is None:
+            if getattr(self._host, "request_resume", None) is None:
                 continue
             expect_repo = pending.expect_repo
             if not expect_repo:
@@ -2738,7 +2776,9 @@ class OrchestratorCore:
                     continue
                 expect_repo = resolved
             try:
-                request_resume(
+                self._send_intake_command(
+                    "request_resume",
+                    pending.worker_name,
                     container.container_id,
                     pending.request_id,
                     expect_repo,
