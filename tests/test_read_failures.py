@@ -26,6 +26,9 @@ from agent_orchestrator.host import (
 from agent_orchestrator.operation_log import OperationEntry, format_entry_text
 from agent_orchestrator.read_failures import (
     DETAIL_LIMIT,
+    OFFLINE_READ,
+    PROBE,
+    STATUS_READ,
     ReadFailureLog,
     cap_detail,
 )
@@ -245,6 +248,32 @@ def test_failed_drain_victim_status_is_status_unreadable() -> None:
     assert "c-low" not in host.stop_calls
 
 
+def test_failed_preemption_successor_status_takes_no_slot() -> None:
+    """A successor whose status read fails is never handed a slot."""
+    host = FakeHost([running("low"), stopped("high")])
+    host.set_queue_items(
+        "high", [QueueItem("org/repo", 1), QueueItem("org/repo", 2)]
+    )
+    host.set_queue_items("low", [QueueItem("org/repo", 1)])
+    core = make_core(host)
+    core.set_selected("low", True)
+    core.set_selected("high", True)
+    core.set_priority("low", 10)
+    core.set_priority("high", 90)
+    for _ in range(3):
+        core.cycle()
+    host.status_read_errors["high"] = HostError("unavailable", "boom")
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    for _ in range(4):
+        core.cycle()
+    assert "status-unreadable" in skips(core, "high")
+    assert "status-pending" not in skips(core, "high")
+    assert core.drains_in_progress == ()
+    assert host.contract_stop_calls == []
+    assert host.start_calls == []
+
+
 # --- Probe detail -------------------------------------------------------------
 
 
@@ -440,11 +469,11 @@ def test_read_failure_log_tracks_kinds_separately(
     """Each (Worker, read kind) is deduped on its own."""
     caplog.set_level(logging.INFO, logger=READ_LOGGER)
     log = ReadFailureLog()
-    log.failed("a", "status read", "HostError: boom")
-    log.failed("a", "Offline Read", "HostError: boom")
-    log.failed("b", "status read", "HostError: boom")
-    log.failed("a", "status read", "HostError: boom")
-    log.succeeded("a", "Probe")
+    log.failed("a", STATUS_READ, "HostError: boom")
+    log.failed("a", OFFLINE_READ, "HostError: boom")
+    log.failed("b", STATUS_READ, "HostError: boom")
+    log.failed("a", STATUS_READ, "HostError: boom")
+    log.succeeded("a", PROBE)
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     infos = [r for r in caplog.records if r.levelno == logging.INFO]
     assert len(warnings) == 3
@@ -454,7 +483,9 @@ def test_read_failure_log_tracks_kinds_separately(
 # --- rendering -------------------------------------------------------------------
 
 
-def entry(action: str, reason: dict[str, object], outcome: str) -> OperationEntry:
+def run_entry(
+    action: str, reason: dict[str, object], outcome: str
+) -> OperationEntry:
     """Return one `run` entry for the renderer."""
     return OperationEntry(
         seq=1,
@@ -471,7 +502,7 @@ def entry(action: str, reason: dict[str, object], outcome: str) -> OperationEntr
 def test_failed_probe_text_shows_detail() -> None:
     """The rendered Probe failure shows the detail after the reason."""
     text = format_entry_text(
-        entry(
+        run_entry(
             "probe",
             {
                 "container_id": "c-solo",
@@ -488,7 +519,7 @@ def test_failed_probe_text_shows_detail() -> None:
 def test_failed_probe_text_without_detail_is_unchanged() -> None:
     """An old Probe entry without detail renders as before."""
     text = format_entry_text(
-        entry(
+        run_entry(
             "probe",
             {"container_id": "c-solo", "error": "unavailable", "reason": "unknown"},
             "unavailable",
@@ -503,7 +534,7 @@ def test_failed_probe_text_without_detail_is_unchanged() -> None:
 def test_status_unreadable_skip_text_shows_detail() -> None:
     """The rendered `status-unreadable` skip shows its detail."""
     text = format_entry_text(
-        entry(
+        run_entry(
             "skip",
             {"code": "status-unreadable", "detail": "HostError: boom"},
             "skipped",
@@ -517,7 +548,9 @@ def test_status_unreadable_skip_text_shows_detail() -> None:
 
 def test_skip_text_without_detail_is_unchanged() -> None:
     """A skip without detail renders as before."""
-    text = format_entry_text(entry("skip", {"code": "status-pending"}, "skipped"))
+    text = format_entry_text(
+        run_entry("skip", {"code": "status-pending"}, "skipped")
+    )
     assert text == (
         f"{utc().isoformat()} run skipped Worker solo: status-pending (skipped)"
     )

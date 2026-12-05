@@ -8,16 +8,19 @@ cause for a (Worker, read kind), and one `INFO` when that read recovers.
 """
 
 import logging
+from typing import Literal
 
 logger = logging.getLogger(__name__)
 
 # Most characters an Operation log `detail` keeps; longer text is cut.
 DETAIL_LIMIT = 300
 
-STATUS_READ = "status read"
-OFFLINE_READ = "Offline Read"
-PROBE = "Probe"
-ONLINE_QUEUE_READ = "online queue read"
+ReadKind = Literal["status read", "Offline Read", "Probe", "online queue read"]
+
+STATUS_READ: ReadKind = "status read"
+OFFLINE_READ: ReadKind = "Offline Read"
+PROBE: ReadKind = "Probe"
+ONLINE_QUEUE_READ: ReadKind = "online queue read"
 
 
 def describe_cause(exc: BaseException) -> str:
@@ -42,9 +45,9 @@ class ReadFailureLog:
     """
 
     def __init__(self) -> None:
-        self._causes: dict[tuple[str, str], str] = {}
+        self._causes: dict[tuple[str, ReadKind], str] = {}
 
-    def failed(self, worker_name: str, kind: str, cause: str) -> None:
+    def failed(self, worker_name: str, kind: ReadKind, cause: str) -> None:
         """Record one failed read of `kind` for a Worker."""
         key = (worker_name, kind)
         if self._causes.get(key) == cause:
@@ -52,7 +55,7 @@ class ReadFailureLog:
         self._causes[key] = cause
         logger.warning("Worker %s: %s failed: %s", worker_name, kind, cause)
 
-    def succeeded(self, worker_name: str, kind: str) -> None:
+    def succeeded(self, worker_name: str, kind: ReadKind) -> None:
         """Record one successful read of `kind` for a Worker."""
         if self._causes.pop((worker_name, kind), None) is None:
             return
