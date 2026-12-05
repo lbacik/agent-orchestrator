@@ -234,6 +234,20 @@ def setup(settings: Settings, run_id: str, scenario: str) -> None:
         print(f"{scenario}: no fixture issues needed")
 
 
+def unreadable_status_reasons(status: object, docker_state: str) -> list[str]:
+    """Return why a Worker whose status is unreadable must not be cleaned up.
+
+    A container Docker still reports as ``created`` never ran on its fresh
+    volume, so it holds no Attempt to lose; an Offline Read of a
+    simple-coding-agent fails there (it writes its instance identity at
+    first start).
+    Any other unreadable Worker needs attention.
+    """
+    if docker_state == "created":
+        return []
+    return [f"status unreadable: {status!r}"]
+
+
 def _worker_health(settings: Settings, listing: Mapping[str, Any]) -> dict[str, list[str]]:
     """Return, per acceptance Worker, why it must not be cleaned up."""
     states = {
@@ -248,7 +262,7 @@ def _worker_health(settings: Settings, listing: Mapping[str, Any]) -> dict[str, 
             continue
         status = agentfleet_json(settings, "status", name)
         if not isinstance(status, Mapping) or status.get("ok") is not True:
-            health[name] = [f"status unreadable: {status!r}"]
+            health[name] = unreadable_status_reasons(status, state)
             continue
         pages = read_attempt_pages(settings, name)
         reasons = needs_attention(status, pages, state)
@@ -281,11 +295,12 @@ def _cleanup_repository(
                         "--delete-branch", "--comment", "Release acceptance teardown.",
                     ]
                 )
+    # Objects, not bare names: see gh_lines.
     branches = gh_lines(
-        ["gh", "api", "--paginate", f"repos/{repository}/branches?per_page=100", "--jq", ".[].name"]
+        ["gh", "api", "--paginate", f"repos/{repository}/branches?per_page=100", "--jq", ".[] | {name}"]
     )
     for branch in branches:
-        name = str(branch)
+        name = str(branch["name"])
         if any(is_fixture_branch(name, number) for number in numbers):
             actions.append(f"delete branch {repository}:{name}")
             if not dry_run:

@@ -58,7 +58,13 @@ have disjoint Demand:
   `docs/agents/project-profile.yml`; `lbacik/simple-coding-agent-sandbox`
   carries `docs/agents/simple-coding-agent-profile.yml`.
 - A fine-grained PAT for the three repositories (contents, issues and pull
-  requests, read & write) and the model credentials of both engines.
+  requests, read & write) and the model credentials of both engines. The
+  repositories are public, so reads succeed even with a read-only token: a
+  Worker halting `claim-interrupted` on a 403 "Resource not accessible by
+  personal access token" from `.../assignees` means the PAT lacks issues
+  or pull requests write. Teardown then reports that Worker `NEEDS
+  ATTENTION`: check that the issue has no assignee, close it by hand, note
+  it, fix the PAT and start over with a reset under a new run id.
 - `uv` and an authenticated `gh` with write access to the three
   repositories (fixture issues are created and closed as you).
 - An Orchestrator build with `queue list` and the Probe (contract 1.3).
@@ -76,13 +82,15 @@ dc() { docker --context "$CTX" compose -f acceptance/compose.yaml "$@"; }
 af() { uv run agentfleet --context "$CTX" "$@"; }
 
 dc --profile orchestrator build  # engines at the pinned refs, and the Orchestrator
+dc rm -f acceptance-a acceptance-b acceptance-s   # on a host used before:
+docker --context "$CTX" volume rm -f acceptance_state-a acceptance_state-b acceptance_data-s
 dc create acceptance-a acceptance-b acceptance-s
 dc up -d orchestrator            # the panel at http://127.0.0.1:8000
 uv run python -m acceptance.fixtures preflight
 ```
 
-`dc create` only creates the Worker containers. From here on the
-Orchestrator and the steps below start and stop them.
+`dc create` only creates the Worker containers, on fresh volumes. From
+here on the Orchestrator and the steps below start and stop them.
 
 ## Running the gate
 
@@ -292,7 +300,10 @@ Teardown closes the run's fixture issues and discards the pull requests
 and branches the Workers opened for them. A Worker left `needs attention`
 is reported as `NEEDS ATTENTION` (a Worker still working as `BUSY`), its
 repository is left untouched, and teardown exits non-zero. It is never cleaned up silently: investigate
-it and add it to the notes.
+it and add it to the notes. A Worker whose container was never started
+(Docker state `created`) holds no Attempt and is reported `ok` even when
+an Offline Read of its status fails, as simple-coding-agent's does before
+its first start.
 
 ## Evidence
 
@@ -315,6 +326,14 @@ contract reads and the tracker events, plus `fixtures.json`,
   without `paused`, an `interrupted` Attempt, or a double Claim.
 
 ## Known limits
+
+- The coding-agent ref must answer a Probe of a Worker that never started:
+  every reset leaves B never started when RUN probes it. Before v0.5.9 it
+  answers `internal` there (lbacik/coding-agent#808), so scenarios 1, 2a,
+  2b and 3 fail on an older `CODING_AGENT_REF`.
+- acceptance-s starts only in scenario 6, so in the scenarios before it
+  `rec stop` warns that its status and attempts list are unreadable. That is
+  expected: an Offline Read of a never-started simple-coding-agent fails.
 
 - RUN sends `resume` to a successor only when RUN itself closed its
   Intake, so scenario 1 doesn't require a `resume` of B on fresh volumes.
