@@ -264,6 +264,11 @@ class OrchestratorCore:
         self._offline_threads: dict[str, _GateThreadInFlight] = {}
         self._action_status_reads_in_flight: dict[str, _GateReadInFlight] = {}
         self._action_status_threads: dict[str, _GateThreadInFlight] = {}
+        # Fresh action statuses read in the current cycle, by Worker name,
+        # with the container they were read from. One background read serves
+        # every caller of its cycle (a Drain is decided and sent on the same
+        # read); the cycle start and any mutation of the Worker drop them.
+        self._cycle_action_statuses: dict[str, tuple[str, WorkerStatus]] = {}
         self._action_command_reads_in_flight: dict[str, _ActionCommandInFlight] = {}
         self._action_command_threads: dict[str, _ActionCommandThreadInFlight] = {}
         self._drains: dict[str, _Drain] = {}
@@ -280,6 +285,7 @@ class OrchestratorCore:
         domain outcome (e.g. ``docker-unreadable``) is remembered; RUN must
         not act on a stale picture of the host.
         """
+        self._cycle_action_statuses.clear()
         try:
             containers = list(self._host.discover())
         except HostError as exc:
@@ -1335,6 +1341,7 @@ class OrchestratorCore:
         self._offline_threads.pop(worker_name, None)
         self._action_status_reads_in_flight.pop(worker_name, None)
         self._action_status_threads.pop(worker_name, None)
+        self._cycle_action_statuses.pop(worker_name, None)
         for request_id in list(self._action_command_reads_in_flight):
             flight = self._action_command_reads_in_flight[request_id]
             if flight.worker_name == worker_name:
@@ -1552,17 +1559,30 @@ class OrchestratorCore:
         postpones only this action to a later cycle.
         """
         worker_name = container.worker_name
-        pending = self._poll_action_status_read(worker_name, container)
-        if pending is not None:
-            return pending
+        cached = self._cycle_action_statuses.get(worker_name)
+        if cached is not None and cached[0] == container.container_id:
+            return cached[1]
+        status = self._poll_action_status_read(worker_name, container)
         # No completed in-flight: start a new read when none is running.
         if (
-            worker_name not in self._action_status_reads_in_flight
+            status is None
+            and worker_name not in self._action_status_reads_in_flight
             and worker_name not in self._action_status_threads
         ):
             self._start_action_status_read(worker_name, container)
-            return self._poll_action_status_read(worker_name, container)
-        return None
+            status = self._poll_action_status_read(worker_name, container)
+        if status is not None:
+            self._cycle_action_statuses[worker_name] = (
+                container.container_id,
+                status,
+            )
+        return status
+
+    def _forget_action_status(self, container_id: str) -> None:
+        """Drop this cycle's fresh status of a container about to be mutated."""
+        for worker_name, (cached_id, _) in list(self._cycle_action_statuses.items()):
+            if cached_id == container_id:
+                self._cycle_action_statuses.pop(worker_name, None)
 
     def _start_action_command_read(
         self, worker_name: str, container_id: str, request_id: str
@@ -1783,6 +1803,7 @@ class OrchestratorCore:
                 outcome="failed",
             )
             return False
+        self._forget_action_status(container_id)
         try:
             request_resume(container_id, resume_id, expect_repo)
         except HostError as exc:
@@ -2384,6 +2405,7 @@ class OrchestratorCore:
                 now,
             )
         request_stop = getattr(self._host, "request_stop")
+        self._forget_action_status(victim_container_id)
         try:
             request_stop(victim_container_id, request_id, expect_repo)
         except HostError as exc:
@@ -2471,6 +2493,7 @@ class OrchestratorCore:
                 now,
             )
         request_resume = getattr(self._host, "request_resume")
+        self._forget_action_status(container_id)
         try:
             request_resume(container_id, request_id, expect_repo)
         except HostError as exc:
@@ -2563,6 +2586,7 @@ class OrchestratorCore:
                 if not resolved:
                     continue
                 expect_repo = resolved
+            self._forget_action_status(container.container_id)
             try:
                 request_stop(
                     container.container_id,
@@ -2737,6 +2761,7 @@ class OrchestratorCore:
                 if not resolved:
                     continue
                 expect_repo = resolved
+            self._forget_action_status(container.container_id)
             try:
                 request_resume(
                     container.container_id,

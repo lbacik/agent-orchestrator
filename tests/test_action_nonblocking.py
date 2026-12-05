@@ -175,3 +175,25 @@ def test_hung_command_read_does_not_block_cycle() -> None:
     core.cycle()
     assert len(host.contract_stop_calls) == stops_before + 1
     assert host.contract_stop_calls[-1][1] == pending_id
+
+
+def test_limit_drain_is_sent_when_status_reads_finish_next_cycle() -> None:
+    """A fresh status read serves every caller of its cycle.
+
+    A real background read is never done in the cycle that starts it.
+    Deciding a limit Drain and sending its `stop` both need the victim's
+    fresh status in the same cycle, so the second caller must not start a
+    read of its own and drop the Drain while it runs.
+    """
+    host = FakeHost([running("low"), running("high")])
+    host.status_reads_finish_next_cycle = True
+    core, _ = make_core(host, utc())
+    core.set_selected("low", True)
+    core.set_selected("high", True)
+    core.set_priority("low", 10)
+    core.set_priority("high", 90)
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    for _ in range(4):
+        core.cycle()
+    assert [call[0] for call in host.contract_stop_calls] == ["c-low"]

@@ -782,6 +782,10 @@ class DockerContractHost:
             )
         instance = self._queue_instance(container_id)
         if instance.state == "running":
+            # The cached state is the last discovery's: a Worker stopped
+            # since then is probed, so only a fresh look refuses it.
+            instance = self._queue_instance(container_id, fresh=True)
+        if instance.state == "running":
             raise QueueUnavailableError(
                 f"Worker {container_id} is running; its queue is read online.",
                 reason="instance_running",
@@ -941,10 +945,12 @@ class DockerContractHost:
         """Alias for the Offline Read of `attempts list`."""
         return self.read_attempts_offline(container_id)
 
-    def _queue_instance(self, container_id: str) -> contract_client.Instance:
+    def _queue_instance(
+        self, container_id: str, *, fresh: bool = False
+    ) -> contract_client.Instance:
         """Resolve one Worker for a queue read; failures are unavailable."""
         try:
-            return self._resolve_instance(container_id)
+            return self._resolve_instance(container_id, fresh=fresh)
         except HostError as exc:
             raise QueueUnavailableError(
                 str(exc), reason=_reason_for_failure(exc)
@@ -990,14 +996,15 @@ class DockerContractHost:
             pass
 
     def _resolve_instance(
-        self, container_id: str
+        self, container_id: str, *, fresh: bool = False
     ) -> contract_client.Instance:
         """Find one Fleet member by container id, or raise a domain outcome.
 
         Reuses the cycle's discovery result so gate refreshes never run a
-        second discovery per Worker; only a cache miss rediscovers.
+        second discovery per Worker; only a cache miss, or ``fresh``,
+        rediscovers.
         """
-        cached = self._fleet_by_id.get(container_id)
+        cached = None if fresh else self._fleet_by_id.get(container_id)
         if cached is not None:
             if cached.contract != str(CONTRACT_MAJOR):
                 raise HostError(
