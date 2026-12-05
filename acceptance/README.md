@@ -328,9 +328,9 @@ contract reads and the tracker events, plus `fixtures.json`,
 ## Known limits
 
 - The coding-agent ref must answer a Probe of a Worker that never started:
-  every reset leaves B never started when RUN probes it. v0.5.8 answers
-  `internal` there (lbacik/coding-agent#808), so scenarios 1, 2a, 2b and 3
-  fail on it; build from a release with the fix (`CODING_AGENT_REF`).
+  every reset leaves B never started when RUN probes it. Before v0.5.9 it
+  answers `internal` there (lbacik/coding-agent#808), so scenarios 1, 2a,
+  2b and 3 fail on an older `CODING_AGENT_REF`.
 - acceptance-s starts only in scenario 6, so in the scenarios before it
   `rec stop` warns that its status and attempts list are unreadable. That is
   expected: an Offline Read of a never-started simple-coding-agent fails.
