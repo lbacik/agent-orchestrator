@@ -39,7 +39,7 @@ class _GateReadRecord:
 
     worker_name: str
     container_id: str
-    started_at_discover: int = 0
+    discover_calls_at_start: int = 0
 
 
 @dataclass
@@ -436,7 +436,7 @@ class FakeHost:
         self._active_status_reads[read_id] = _GateReadRecord(
             worker_name=target.worker_name,
             container_id=container_id,
-            started_at_discover=self.discover_calls,
+            discover_calls_at_start=self.discover_calls,
         )
         return read_id
 
@@ -449,7 +449,7 @@ class FakeHost:
             return None
         if (
             self.status_reads_finish_next_cycle
-            and self.discover_calls <= record.started_at_discover
+            and self.discover_calls <= record.discover_calls_at_start
         ):
             return None
         del self._active_status_reads[read_id]

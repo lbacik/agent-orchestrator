@@ -177,7 +177,7 @@ def test_hung_command_read_does_not_block_cycle() -> None:
     assert host.contract_stop_calls[-1][1] == pending_id
 
 
-def test_limit_drain_is_sent_when_status_reads_finish_next_cycle() -> None:
+def test_limit_drain_stop_reuses_the_cycles_fresh_status() -> None:
     """A fresh status read serves every caller of its cycle.
 
     A real background read is never done in the cycle that starts it.
@@ -194,6 +194,8 @@ def test_limit_drain_is_sent_when_status_reads_finish_next_cycle() -> None:
     core.set_priority("high", 90)
     core.set_running_limit(1)
     core.set_run_enabled(True)
+    # Each read is done one cycle after it starts, so a few cycles are
+    # enough; before the fix no number of cycles sent the `stop`.
     for _ in range(4):
         core.cycle()
     assert [call[0] for call in host.contract_stop_calls] == ["c-low"]
