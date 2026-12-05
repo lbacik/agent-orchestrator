@@ -7,8 +7,8 @@ resolution-markers = [
 
 [[package]]
 name = "agent-operator-contract"
-version = "1.3.0"
-source = { git = "https://github.com/lbacik/agent-operator-contract?rev=v1.3.0#adbc20869ade222e2108fec008f7882acb8d1451" }
+version = "1.4.0"
+source = { git = "https://github.com/lbacik/agent-operator-contract?rev=v1.4.0#88c102a2da6c82b040a253335e938e552bc41481" }
 
 [[package]]
 name = "agent-orchestrator"
@@ -30,7 +30,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-operator-contract", git = "https://github.com/lbacik/agent-operator-contract?rev=v1.3.0" },
+    { name = "agent-operator-contract", git = "https://github.com/lbacik/agent-operator-contract?rev=v1.4.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "uvicorn", specifier = ">=0.55.0" },

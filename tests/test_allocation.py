@@ -92,3 +92,34 @@ def test_uncovered_keeps_unknown_as_unknown() -> None:
 
     assert uncovered["alpha"] == {("org/repo", 1)}
     assert uncovered["beta"] is None
+
+
+def test_demand_compares_repositories_case_insensitively() -> None:
+    """One item spelled with different repository case counts once."""
+    queues: dict[str, set[tuple[str, int]] | None] = {
+        "alpha": {("Owner/Repo", 1)},
+        "beta": {("owner/repo", 1), ("owner/repo", 2)},
+    }
+
+    demand = demand_union(queues)
+
+    assert len(demand) == 2
+    # Demand keeps a readable original spelling, never a lower-cased one.
+    assert {repository for repository, _number in demand} <= {
+        "Owner/Repo",
+        "owner/repo",
+    }
+
+
+def test_uncovered_compares_repositories_case_insensitively() -> None:
+    """An item covered above under another spelling is not uncovered below."""
+    uncovered = uncovered_by_rank(
+        ["alpha", "beta"],
+        {
+            "alpha": {("Owner/Repo", 1)},
+            "beta": {("owner/repo", 1), ("owner/repo", 2)},
+        },
+    )
+
+    assert uncovered["alpha"] == {("Owner/Repo", 1)}
+    assert uncovered["beta"] == {("owner/repo", 2)}

@@ -20,7 +20,11 @@ class QueueItem:
     number: int
 
     def key(self) -> str:
-        """Return the Demand identity `repository#number`."""
+        """Return `repository#number` in this item's spelling.
+
+        Demand compares items ignoring repository case
+        (``allocation.demand_key``); this key keeps the readable spelling.
+        """
         return f"{self.repository}#{self.number}"
 
 
@@ -89,6 +93,8 @@ class WorkerStatus:
     recent_commands: tuple[StatusCommand, ...] = ()
     has_retained_attempt: bool = False
     repository: str = ""
+    """The Worker's Target Repository; empty when unknown, as for an
+    Unstarted Worker read offline. Never sent as ``--expect-repo`` empty."""
 
 
 class HostError(Exception):

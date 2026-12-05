@@ -106,6 +106,9 @@ class FakeHost:
         self._repositories: dict[str, str] = (
             dict(repositories) if repositories is not None else {}
         )
+        # Unstarted Workers by name, with the repository each records once
+        # its engine first starts.
+        self._unstarted: dict[str, str] = {}
         self._probe_seq: int = 0
         self._active_probes: dict[str, _ProbeRecord] = {}
         self.probe_start_counts: dict[str, int] = {}
@@ -276,7 +279,12 @@ class FakeHost:
         return self._unavailable_reasons.get(worker_name, "unknown")
 
     def repository_for(self, worker_name: str) -> str:
-        """Return the Worker's Target Repository, defaulting per Worker."""
+        """Return the Worker's Target Repository, defaulting per Worker.
+
+        An Unstarted Worker has none recorded yet: it answers empty.
+        """
+        if worker_name in self._unstarted:
+            return ""
         configured = self._repositories.get(worker_name)
         if isinstance(configured, str) and configured:
             return configured
@@ -285,6 +293,14 @@ class FakeHost:
     def set_repository(self, worker_name: str, repository: str) -> None:
         """Set the Target Repository one Worker's status reports."""
         self._repositories[worker_name] = repository
+
+    def set_unstarted(self, worker_name: str, repository: str) -> None:
+        """Make one Worker an Unstarted Worker (the contract's Unstarted Instance).
+
+        Its status names no Target Repository until its first start, which
+        records ``repository``; its Probe still returns its queue items.
+        """
+        self._unstarted[worker_name] = repository
 
     def set_capabilities(
         self, worker_name: str, capabilities: tuple[str, ...]
@@ -662,6 +678,9 @@ class FakeHost:
             self._containers = updated
             if container_id in self.crash_after_start:
                 self._crash_pending[container_id] = 1
+            if worker_name in self._unstarted:
+                # The engine records its Target Repository on its first start.
+                self._repositories[worker_name] = self._unstarted.pop(worker_name)
             if worker_name:
                 self._ensure_drain_state(worker_name, "running")
                 # A started Worker keeps its Intake; a closed Intake stays

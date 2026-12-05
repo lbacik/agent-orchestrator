@@ -1,4 +1,4 @@
-"""Docker contract Host on the agent-operator-contract client v1.3.0."""
+"""Docker contract Host on the agent-operator-contract client v1.4.0."""
 
 from __future__ import annotations
 
@@ -91,7 +91,7 @@ class _RunningProbe:
     stderr: IO[bytes]
     container_name: str
     deadline: float
-    repository: str
+    repository: str | None
 
     def close(self) -> None:
         """Release the output files."""
@@ -288,14 +288,16 @@ def _error_for_client(exc: Exception) -> HostError:
 
 
 def _queue_reading(
-    result: contract_client.ExecResult, repository: str
+    result: contract_client.ExecResult, repository: str | None
 ) -> QueueReading:
     """Map a ``queue list`` reply, online or from a Probe, to a QueueReading.
 
     Every item must belong to the Worker's Target Repository, compared
-    case-insensitively (spec 7.7), and keeps that repository's spelling so
-    Demand keys match across Workers; any other item makes the reading
-    unavailable. The reading is complete only when the producer saw the
+    case-insensitively (spec 7.7), and keeps that repository's spelling;
+    any other item makes the reading unavailable. An Unstarted Worker has
+    no Target Repository known (``repository`` is None): then no item is
+    foreign, and each keeps the spelling the Probe reported. The reading
+    is complete only when the producer saw the
     whole tracker and listed every item it counted: the domain counts items,
     so a list capped below ``count`` is a lower bound like an incomplete
     tracker read.
@@ -327,22 +329,38 @@ def _queue_reading(
         raise QueueUnavailableError(
             f"queue list result is invalid: {problems}", reason="unknown"
         )
-    foreign = [
-        entry["repository"]
-        for entry in doc["items"]
-        if entry["repository"].casefold() != repository.casefold()
-    ]
-    if foreign:
-        raise QueueUnavailableError(
-            f"queue list names items outside {repository}: {sorted(set(foreign))}",
-            reason="unknown",
-        )
+    if repository is not None:
+        foreign = [
+            entry["repository"]
+            for entry in doc["items"]
+            if entry["repository"].casefold() != repository.casefold()
+        ]
+        if foreign:
+            raise QueueUnavailableError(
+                f"queue list names items outside {repository}: "
+                f"{sorted(set(foreign))}",
+                reason="unknown",
+            )
     items = tuple(
-        QueueItem(repository=repository, number=entry["number"])
+        QueueItem(
+            repository=repository or entry["repository"], number=entry["number"]
+        )
         for entry in doc["items"]
     )
     complete = doc["complete"] is True and len(items) >= doc["count"]["value"]
     return QueueReading(items=items, complete=complete)
+
+
+def _target_repository(identity: dict[str, Any]) -> str | None:
+    """Return the Target Repository ``identity`` names, or None when unknown.
+
+    An Unstarted Worker's Offline Read answers ``repository: null``
+    (contract 1.4); it is never used as a repository.
+    """
+    repository = identity.get("repository")
+    if isinstance(repository, str) and repository:
+        return repository
+    return None
 
 
 def _raise_for_envelope(envelope: dict[str, object], exit_code: int) -> NoReturn:
@@ -648,7 +666,13 @@ class DockerContractHost:
                 f"identity unreadable: {exc}",
                 reason=_reason_for_failure(exc),
             ) from exc
-        repository = self._require_queue_capability(identity)
+        self._require_queue_capability(identity)
+        repository = _target_repository(identity)
+        if repository is None:
+            # Only an Offline Read may name no Target Repository (spec 12.1).
+            raise QueueUnavailableError(
+                "identity names no Target Repository.", reason="unknown"
+            )
         try:
             result = contract_client.invoke(
                 self._docker,
@@ -797,7 +821,9 @@ class DockerContractHost:
                 f"identity unreadable: {exc}",
                 reason=_reason_for_failure(exc),
             ) from exc
-        repository = self._require_queue_capability(identity)
+        self._require_queue_capability(identity)
+        # An Unstarted Worker names none; its Probe then keeps every item.
+        repository = _target_repository(identity)
         try:
             target = contract_client.inspect_probe_target(
                 self._docker, instance, timeout=self._timeout
@@ -961,11 +987,8 @@ class DockerContractHost:
                 str(exc), reason=_reason_for_failure(exc)
             ) from exc
 
-    def _require_queue_capability(self, identity: dict[str, Any]) -> str:
-        """Refuse a Worker whose ``identity`` does not advertise ``queue``.
-
-        Returns the Worker's Target Repository from the same ``identity``.
-        """
+    def _require_queue_capability(self, identity: dict[str, Any]) -> None:
+        """Refuse a Worker whose ``identity`` does not advertise ``queue``."""
         try:
             # The client's capability gate covers reads such as `queue list`
             # too, despite its name.
@@ -978,12 +1001,6 @@ class DockerContractHost:
             raise QueueUnavailableError(
                 str(exc), reason=_reason_for_failure(exc)
             ) from exc
-        repository = identity.get("repository")
-        if not isinstance(repository, str) or not repository:
-            raise QueueUnavailableError(
-                "identity names no Target Repository.", reason="unknown"
-            )
-        return repository
 
     def _remove_probe_container(self, name: str) -> None:
         """Remove a Probe container that outlived its budget, best effort."""
@@ -1150,7 +1167,9 @@ class DockerContractHost:
             pending_stop=pending,
             recent_commands=tuple(commands),
             has_retained_attempt=has_retained,
-            repository=snapshot.identity.repository,
+            # An Unstarted Worker read offline names no Target Repository
+            # (contract 1.4): the domain keeps it unknown, as an empty one.
+            repository=snapshot.identity.repository or "",
         )
 
     def _command_from_record(self, record: dict[str, Any]) -> StatusCommand:

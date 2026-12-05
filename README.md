@@ -21,7 +21,7 @@ uv run agent-orchestrator --state-dir ./state   # serve the app on 127.0.0.1:800
 Open <http://127.0.0.1:8000/>. Use `--host` and `--port` to change the address.
 The entry point uses the real Docker contract Host: it reads Workers through
 the Docker socket with the `agent-operator-contract` client (pinned at
-`v1.3.0`). Without a Docker daemon the Inventory stays empty and discovery
+`v1.4.0`). Without a Docker daemon the Inventory stays empty and discovery
 reports `docker-unreadable`; the `create_app()` factory without arguments
 still serves demo Workers for UI work.
 
