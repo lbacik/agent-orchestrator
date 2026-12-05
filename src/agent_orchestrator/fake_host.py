@@ -39,6 +39,7 @@ class _GateReadRecord:
 
     worker_name: str
     container_id: str
+    discover_calls_at_start: int = 0
 
 
 @dataclass
@@ -111,6 +112,10 @@ class FakeHost:
         self._status_read_seq: int = 0
         self._active_status_reads: dict[str, _GateReadRecord] = {}
         self.hold_status_reads: bool = False
+        # A real background read takes wall time, so it is never done in the
+        # cycle that starts it; set this to finish status reads only after
+        # the next discovery (the next cycle).
+        self.status_reads_finish_next_cycle: bool = False
         self._hung_status: set[str] = set()
         self._offline_read_seq: int = 0
         self._active_offline_reads: dict[str, _GateReadRecord] = {}
@@ -429,7 +434,9 @@ class FakeHost:
         self._status_read_seq += 1
         read_id = f"sread-{self._status_read_seq}"
         self._active_status_reads[read_id] = _GateReadRecord(
-            worker_name=target.worker_name, container_id=container_id
+            worker_name=target.worker_name,
+            container_id=container_id,
+            discover_calls_at_start=self.discover_calls,
         )
         return read_id
 
@@ -439,6 +446,11 @@ class FakeHost:
         if record is None:
             raise HostError("unavailable", f"Unknown status read: {read_id}.")
         if self.hold_status_reads or record.worker_name in self._hung_status:
+            return None
+        if (
+            self.status_reads_finish_next_cycle
+            and self.discover_calls <= record.discover_calls_at_start
+        ):
             return None
         del self._active_status_reads[read_id]
         target: DiscoveredContainer | None = None

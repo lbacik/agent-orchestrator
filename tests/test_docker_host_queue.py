@@ -510,6 +510,21 @@ def test_running_worker_is_never_probed(
     assert docker.calls() == []
 
 
+def test_worker_stopped_since_the_last_discovery_is_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Worker cached as running but stopped since is probed, not refused."""
+    docker = _FakeDocker(tmp_path, monkeypatch)
+    mock_discovery(monkeypatch, make_instance("alpha", "cid-alpha", state="running"))
+    host = DockerContractHost(docker=str(docker.path))
+    host.discover()
+    _stopped(monkeypatch, ["queue"])
+
+    reading = _poll_until_done(host, host.start_probe("cid-alpha"))
+
+    assert len(reading.items) == 2
+
+
 def test_worker_started_before_the_probe_is_not_probed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
