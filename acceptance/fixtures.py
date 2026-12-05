@@ -238,8 +238,9 @@ def unreadable_status_reasons(status: object, docker_state: str) -> list[str]:
     """Return why a Worker whose status is unreadable must not be cleaned up.
 
     A container Docker still reports as ``created`` never ran on its fresh
-    volume, so it holds no Attempt to lose; simple-coding-agent can't read
-    such a volume offline (it writes its instance identity at first start).
+    volume, so it holds no Attempt to lose; an Offline Read of a
+    simple-coding-agent fails there (it writes its instance identity at
+    first start).
     Any other unreadable Worker needs attention.
     """
     if docker_state == "created":
@@ -294,8 +295,7 @@ def _cleanup_repository(
                         "--delete-branch", "--comment", "Release acceptance teardown.",
                     ]
                 )
-    # `--jq` prints a bare string raw, not as JSON, so the names come wrapped
-    # in objects to keep one JSON value per line for gh_lines.
+    # Objects, not bare names: see gh_lines.
     branches = gh_lines(
         ["gh", "api", "--paginate", f"repos/{repository}/branches?per_page=100", "--jq", ".[] | {name}"]
     )

@@ -1,4 +1,5 @@
-"""Pure parts of the acceptance fixture scripts and their settings.
+"""Pure parts of the acceptance fixture scripts and their settings, and
+teardown's tracker cleanup over a faked `gh`.
 
 Setup refuses a host with other contract Workers; teardown reports, and
 never cleans up, a Worker left `needs attention`, and discards only the
@@ -15,7 +16,6 @@ import pytest
 
 import acceptance.fixtures
 import acceptance.tools
-
 from acceptance.fixtures import (
     _cleanup_repository,
     busy_reason,
@@ -170,7 +170,7 @@ def test_health_label_tells_busy_from_needs_attention() -> None:
 def test_teardown_dry_run_lists_fixture_branches_from_raw_gh_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`gh api --jq` prints a string result raw (`main`), not as JSON (`"main"`)."""
+    """Teardown's branch query must survive real `gh` output (see gh_lines)."""
 
     def fake_gh(argv: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
         joined = " ".join(argv)
@@ -202,7 +202,7 @@ def test_teardown_dry_run_lists_fixture_branches_from_raw_gh_output(
 
 
 def test_unreadable_status_of_a_never_started_worker_does_not_block_teardown() -> None:
-    """simple-coding-agent can't read a volume it never ran on (no instance identity)."""
+    """An Offline Read of a never-started simple-coding-agent fails (no instance identity)."""
     refusal = {"ok": False, "error": {"code": "internal", "message": "instance.json is missing"}}
 
     assert unreadable_status_reasons(refusal, "created") == []
