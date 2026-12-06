@@ -60,15 +60,24 @@ def _read_json(path: Path) -> Any:
 
 
 def load_contracts(directory: Path) -> dict[str, WorkerContract]:
-    """Read every Worker's ``status`` and ``attempts list`` captures."""
+    """Read every Worker's ``status`` and ``attempts list`` captures.
+
+    A Worker whose ``status`` capture is an error envelope is left out, as
+    the recorder warned (a never-started simple-coding-agent has no
+    readable Offline Read). The checks then treat it as a Worker with no
+    contract evidence: a ``docker stop`` of it is still a violation.
+    """
     contracts: dict[str, WorkerContract] = {}
     if not directory.is_dir():
         return contracts
     for status_path in sorted(directory.glob(f"*{STATUS_SUFFIX}")):
         worker = status_path.name[: -len(STATUS_SUFFIX)]
+        status = _read_json(status_path)
+        if status.get("ok") is False:
+            continue
         attempts_path = directory / f"{worker}{ATTEMPTS_SUFFIX}"
         pages = _read_json(attempts_path) if attempts_path.exists() else []
-        contracts[worker] = contract_from_documents(worker, _read_json(status_path), pages)
+        contracts[worker] = contract_from_documents(worker, status, pages)
     return contracts
 
 

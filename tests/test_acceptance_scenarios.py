@@ -200,6 +200,21 @@ def test_rotation_with_probe_passes(tmp_path: Path) -> None:
     assert judge_scenario("1-rotation-probe", evidence) == []
 
 
+def test_unreadable_contract_of_a_never_started_worker_is_left_out(tmp_path: Path) -> None:
+    s = rotation(tmp_path)
+    unreadable = {
+        "contract": "1.2",
+        "ok": False,
+        "error": {"code": "internal", "message": "the stopped volume could not be read"},
+    }
+    s.contracts["acceptance-s"] = (unreadable, [unreadable])
+
+    evidence = load_evidence(s.write())
+
+    assert "acceptance-s" not in evidence.contracts
+    assert judge_scenario("1-rotation-probe", evidence) == []
+
+
 def test_rotation_with_a_stopped_mid_task_fails_on_docker(tmp_path: Path) -> None:
     evidence = load_evidence(rotation(tmp_path, stop_minute=5).write())
 
