@@ -1,0 +1,24 @@
+# The acceptance Project Profile of acceptance-a and acceptance-b, supplied
+# by the Workflow Configuration (`target.profile`), so the sandbox
+# repositories' own `docs/agents/project-profile.yml` is never read.
+#
+# It is the sandboxes' profile with the park (../park/park.sh, baked in at
+# /etc/coding-agent/acceptance-park.sh) in front of `bootstrap`. The
+# park's 1200 s ceiling stays below the Workflow Configuration's
+# `worker.command-timeout-seconds`, which bounds the whole command.
+
+schema: 2
+language: python
+working_directory: "."
+toolchain:
+  python: "3.13"
+  package_manager: uv
+commands:
+  bootstrap: sh /etc/coding-agent/acceptance-park.sh 1200 && uv sync --frozen
+  test_all: uv run pytest -q --junit-xml={evidence_dir}/test_all.xml
+  test_targeted: uv run pytest -q --junit-xml={evidence_dir}/test_targeted.xml {path}
+evidence:
+  format: junit-xml
+  test_all: "{evidence_dir}/test_all.xml"
+  test_targeted: "{evidence_dir}/test_targeted.xml"
+checks: none

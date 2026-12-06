@@ -138,7 +138,7 @@ def _rotation_steps(*, recovered: bool) -> list[Step]:
 
 
 def judge_rotation_probe(evidence: Evidence) -> list[Violation]:
-    """1. A drained after its last task; B, read by a Probe, starts after it."""
+    """1. Idle A drained; B, read by a Probe, starts after it."""
     return [
         *common_checks(evidence),
         *check_operation(evidence.operations, [Step(WORKER_B, "probe", "counted", {"count": 1})]),
@@ -217,7 +217,7 @@ SCENARIOS: dict[str, Scenario] = {
         Scenario(
             "1-rotation-probe",
             "Rotation with Probe",
-            (WORKER_A, WORKER_B),
+            (WORKER_B,),
             judge_rotation_probe,
         ),
         Scenario(
