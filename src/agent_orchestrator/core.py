@@ -4122,14 +4122,14 @@ class OrchestratorCore:
             if self._gate_unknown(successor):
                 self._log_skip(successor, "gate-unknown", {})
                 continue
+            need = uncovered.get(successor)
+            if need is None or len(need) == 0:
+                continue
             successor_matches = grouped.get(successor, [])
             if len(successor_matches) == 1:
                 if self._fresh_action_status(successor_matches[0]) is None:
                     self._log_status_skip(successor)
                     continue
-            need = uncovered.get(successor)
-            if need is None or len(need) == 0:
-                continue
             successor_priority = priorities.get(successor, 50)
             candidates: list[
                 tuple[int, str, DiscoveredContainer, bool]
