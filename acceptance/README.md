@@ -401,7 +401,7 @@ contract reads and the tracker events, plus `fixtures.json`,
   acceptance-s fails the sandbox's `uv sync` and ends its Attempt
   `infrastructure_error` (no `attention_required`, and the issue loses
   `ready-for-agent`, so it isn't claimed again). The verdict doesn't
-  depend on how the task ends.
+  depend on how the task ends (lbacik/simple-coding-agent#459).
 
 - RUN sends `resume` to a successor only when RUN itself closed its
   Intake, so scenario 1 doesn't require a `resume` of B on fresh volumes.
