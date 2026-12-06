@@ -446,19 +446,23 @@ def test_repeated_failure_logs_once_per_cause_and_recovery(
     caplog.set_level(logging.INFO, logger=READ_LOGGER)
     host = FakeHost([stopped("solo")])
     host.status_read_errors["solo"] = HostError("unavailable", "boom")
-    core = make_core(host)
+    current: list[datetime] = [utc()]
+    core = make_core(host, current)
     for _ in range(5):
         core.cycle()
     assert len(read_records(caplog, logging.WARNING, "status read")) == 1
     host.status_read_errors["solo"] = HostError("unavailable", "bang")
+    current[0] = current[0] + timedelta(seconds=301)
     for _ in range(3):
         core.cycle()
     assert len(read_records(caplog, logging.WARNING, "status read")) == 2
     host.status_read_errors.clear()
+    current[0] = current[0] + timedelta(seconds=301)
     for _ in range(3):
         core.cycle()
     assert len(read_records(caplog, logging.INFO, "status read")) == 1
     host.status_read_errors["solo"] = HostError("unavailable", "bang")
+    current[0] = current[0] + timedelta(seconds=301)
     core.cycle()
     assert len(read_records(caplog, logging.WARNING, "status read")) == 3
 

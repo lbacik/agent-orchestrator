@@ -1,7 +1,7 @@
 """Hold and needs-attention: RUN never overrides a deliberate pause."""
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from agent_orchestrator.core import OrchestratorCore
 from agent_orchestrator.fake_host import FakeHost
@@ -46,13 +46,15 @@ def stopped(name: str) -> DiscoveredContainer:
     )
 
 
-def make_core(host: FakeHost, start: datetime) -> OrchestratorCore:
+def make_core(
+    host: FakeHost, start: datetime
+) -> tuple[OrchestratorCore, list[datetime]]:
     """Build a core on the Fake Host with an injected clock."""
     current, clock = make_clock(start)
     store = StateStore(None, clock=clock)
     core = OrchestratorCore(host, store)
     core.cycle()
-    return core
+    return core, current
 
 
 def select_all(core: OrchestratorCore, names: list[str]) -> None:
@@ -72,7 +74,7 @@ def test_hold_external_stop_never_started_and_logged_once() -> None:
     host = FakeHost([running("low"), running("high")])
     host.set_queue_items("high", [QueueItem("org/repo", 1)])
     host.set_queue_items("low", [QueueItem("org/repo", 1)])
-    core = make_core(host, utc())
+    core, current = make_core(host, utc())
     select_all(core, ["low", "high"])
     core.set_priority("high", 90)
     core.set_priority("low", 10)
@@ -101,12 +103,13 @@ def test_hold_closed_with_no_stop_is_hold() -> None:
     """Closed Intake with no stop among newest 20 is a Hold."""
     host = FakeHost([stopped("solo")])
     host.set_queue_items("solo", [QueueItem("org/repo", 1)])
-    core = make_core(host, utc())
+    core, current = make_core(host, utc())
     select_all(core, ["solo"])
     core.cycle()
     core.set_running_limit(1)
     core.set_run_enabled(True)
     host.set_intake("solo", "closed")
+    current[0] = utc() + timedelta(seconds=61)
     core.cycle()
     core.cycle()
     assert "c-solo" not in host.start_calls
@@ -125,7 +128,7 @@ def test_held_paused_running_reclaimed_without_new_stop() -> None:
     host = FakeHost([running("low"), stopped("high")])
     host.set_queue_items("high", [QueueItem("org/repo", 7)])
     host.set_queue_items("low", [QueueItem("org/repo", 7)])
-    core = make_core(host, utc())
+    core, current = make_core(host, utc())
     select_all(core, ["low", "high"])
     core.set_priority("high", 90)
     core.set_priority("low", 10)
@@ -134,6 +137,7 @@ def test_held_paused_running_reclaimed_without_new_stop() -> None:
     core.set_run_enabled(True)
     host.external_stop_command("low", "ext-hold")
     host.set_instance_state("low", "paused")
+    current[0] = utc() + timedelta(seconds=61)
     core.cycle()
     assert "c-low" in host.stop_calls
     assert host.contract_stop_calls == []
@@ -148,7 +152,7 @@ def test_needs_attention_recovering_no_action_but_occupies_slot() -> None:
     host = FakeHost([running("busy"), stopped("idle")])
     host.set_queue_items("busy", [QueueItem("org/repo", 1)])
     host.set_queue_items("idle", [QueueItem("org/repo", 2)])
-    core = make_core(host, utc())
+    core, current = make_core(host, utc())
     select_all(core, ["busy", "idle"])
     core.set_priority("idle", 90)
     core.set_priority("busy", 10)
@@ -156,6 +160,7 @@ def test_needs_attention_recovering_no_action_but_occupies_slot() -> None:
     core.set_running_limit(1)
     core.set_run_enabled(True)
     host.set_instance_state("busy", "recovering")
+    current[0] = utc() + timedelta(seconds=61)
     core.cycle()
     core.cycle()
     assert host.contract_stop_calls == []
@@ -171,7 +176,7 @@ def test_needs_attention_retained_no_action() -> None:
     host = FakeHost([running("low"), stopped("high")])
     host.set_queue_items("high", [QueueItem("org/repo", 5)])
     host.set_queue_items("low", [QueueItem("org/repo", 5)])
-    core = make_core(host, utc())
+    core, current = make_core(host, utc())
     select_all(core, ["low", "high"])
     core.set_priority("high", 90)
     core.set_priority("low", 10)
@@ -180,6 +185,7 @@ def test_needs_attention_retained_no_action() -> None:
     core.set_run_enabled(True)
     host.set_retained_attempt("low", "att-9")
     host.set_instance_state("low", "recovering")
+    current[0] = utc() + timedelta(seconds=61)
     core.cycle()
     core.cycle()
     assert host.contract_stop_calls == []
@@ -189,12 +195,13 @@ def test_needs_attention_retained_no_action() -> None:
     # A stopped Retained Attempt is skipped with needs-attention.
     host2 = FakeHost([stopped("solo")])
     host2.set_queue_items("solo", [QueueItem("org/repo", 5)])
-    core2 = make_core(host2, utc())
+    core2, current2 = make_core(host2, utc())
     select_all(core2, ["solo"])
     core2.cycle()
     core2.set_running_limit(1)
     core2.set_run_enabled(True)
     host2.set_retained_attempt("solo", "att-9")
+    current2[0] = utc() + timedelta(seconds=61)
     core2.cycle()
     core2.cycle()
     assert "c-solo" not in host2.start_calls
@@ -212,12 +219,13 @@ def test_needs_attention_unfinished_offline_no_start() -> None:
     """A stopped Worker with an unfinished Attempt (Offline Read) is left alone."""
     host = FakeHost([stopped("solo")])
     host.set_queue_items("solo", [QueueItem("org/repo", 3)])
-    core = make_core(host, utc())
+    core, current = make_core(host, utc())
     select_all(core, ["solo"])
     core.cycle()
     core.set_running_limit(1)
     core.set_run_enabled(True)
     host.set_unfinished_attempt("solo", "att-u")
+    current[0] = utc() + timedelta(seconds=61)
     core.cycle()
     core.cycle()
     assert "c-solo" not in host.start_calls
@@ -235,7 +243,7 @@ def test_new_hold_logged_as_observed() -> None:
     """A new Hold is logged with source observed."""
     host = FakeHost([running("alpha")])
     host.set_queue_items("alpha", [QueueItem("org/repo", 1)])
-    core = make_core(host, utc())
+    core, current = make_core(host, utc())
     select_all(core, ["alpha"])
     core.cycle()
     core.set_running_limit(1)
@@ -248,6 +256,7 @@ def test_new_hold_logged_as_observed() -> None:
     ]
     assert before == []
     host.external_stop_command("alpha", "ext-new")
+    current[0] = utc() + timedelta(seconds=61)
     core.cycle()
     observed = [
         e

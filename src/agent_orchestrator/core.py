@@ -67,6 +67,13 @@ PROBE_REFRESH_SECONDS = 120.0
 # Budget for one background gate read (status or Offline Read); a hung
 # read stays unknown past its budget and is never read as healthy.
 GATE_BUDGET_SECONDS = 60.0
+# Minimum interval between background gate reads of one Worker. Running
+# and stopped selected Workers are re-read at most every 60 s, in line
+# with the allocation cadence; unselected Workers are re-read less often
+# since RUN never acts on them and the panel tolerates a staler gate.
+# A failed read backs off by the same interval instead of retrying at once.
+GATE_REFRESH_SECONDS = 60.0
+GATE_UNSELECTED_REFRESH_SECONDS = 300.0
 # Budget for one background action-candidate read (status or command); a hung
 # read postpones only that action past its budget and is never guessed.
 ACTION_BUDGET_SECONDS = 60.0
@@ -271,6 +278,16 @@ class OrchestratorCore:
         self._gate_status_container: dict[str, str] = {}
         self._gate_offline: dict[str, tuple[AttemptSummary, ...]] = {}
         self._gate_offline_container: dict[str, str] = {}
+        # Last background gate read per (Worker, kind), with the container
+        # it read. The pump starts a new read only when the interval for the
+        # Worker's selection has elapsed, so an idle Orchestrator does not
+        # re-read every cycle; failures back off by the same interval.
+        self._gate_last_read: dict[tuple[str, str], tuple[datetime, str]] = {}
+        # Last seen Docker state per Worker, to re-read at once when a
+        # container flips running<->stopped under the same container id.
+        # Without this an external stop/start would reuse the old state's
+        # gate until the interval elapsed.
+        self._gate_last_docker_state: dict[str, str] = {}
         self._status_reads_in_flight: dict[str, _GateReadInFlight] = {}
         self._offline_reads_in_flight: dict[str, _GateReadInFlight] = {}
         self._status_threads: dict[str, _GateThreadInFlight] = {}
@@ -1394,12 +1411,60 @@ class OrchestratorCore:
                 return None
         return offline
 
+    def _gate_interval_for(self, worker_name: str) -> float:
+        """Return the gate re-read interval for one Worker.
+
+        Selected Workers are re-read at least every minute, in line with
+        the allocation cadence; unselected Workers are re-read less often
+        since RUN never acts on them.
+        """
+        settings = self._store.get_worker(worker_name)
+        if settings is not None and settings.selected:
+            return GATE_REFRESH_SECONDS
+        return GATE_UNSELECTED_REFRESH_SECONDS
+
+    def _gate_read_due(
+        self,
+        worker_name: str,
+        kind: str,
+        container: DiscoveredContainer,
+        now: datetime,
+    ) -> bool:
+        """Return True when a background gate read of `kind` is due.
+
+        A Worker without a recorded read is due at once, as is a Worker
+        whose container was recreated since the last read. Otherwise the
+        Worker's selection interval must have elapsed; this keeps an idle
+        Orchestrator from re-reading every cycle and backs failed reads
+        off instead of retrying at once.
+        """
+        last = self._gate_last_read.get((worker_name, kind))
+        if last is None:
+            return True
+        last_at, last_container = last
+        if last_container != container.container_id:
+            return True
+        elapsed = (now - last_at).total_seconds()
+        return elapsed >= self._gate_interval_for(worker_name)
+
+    def _record_gate_attempt(
+        self,
+        worker_name: str,
+        kind: str,
+        container: DiscoveredContainer,
+        now: datetime,
+    ) -> None:
+        """Remember that a gate read of `kind` was attempted now."""
+        self._gate_last_read[(worker_name, kind)] = (now, container.container_id)
+
     def _invalidate_gate(self, worker_name: str) -> None:
         """Forget cached gates and in-flights after a mutation."""
         self._gate_status.pop(worker_name, None)
         self._gate_status_container.pop(worker_name, None)
         self._gate_offline.pop(worker_name, None)
         self._gate_offline_container.pop(worker_name, None)
+        self._gate_last_read.pop((worker_name, "status"), None)
+        self._gate_last_read.pop((worker_name, "offline"), None)
         self._status_reads_in_flight.pop(worker_name, None)
         self._offline_reads_in_flight.pop(worker_name, None)
         self._status_threads.pop(worker_name, None)
@@ -1426,6 +1491,7 @@ class OrchestratorCore:
         once instead of once per Worker. A hung read leaves the gate
         unknown instead of blocking forever.
         """
+        now = self._now()
         starter = getattr(self._host, "start_status_read", None)
         poller = getattr(self._host, "poll_status_read", None)
         # Prefer the background pair with an immediate poll so Fake Hosts
@@ -1434,6 +1500,7 @@ class OrchestratorCore:
         try:
             if callable(starter) and callable(poller):
                 result = poller(starter(container.container_id))
+                self._record_gate_attempt(worker_name, "status", container, now)
                 if result is not None:
                     self._gate_status[worker_name] = result
                     self._gate_status_container[worker_name] = (
@@ -1444,6 +1511,9 @@ class OrchestratorCore:
                 reader = getattr(self._host, "read_status", None)
                 if reader is not None:
                     result2 = reader(container.container_id)
+                    self._record_gate_attempt(
+                        worker_name, "status", container, now
+                    )
                     if isinstance(result2, WorkerStatus):
                         self._gate_status[worker_name] = result2
                         self._gate_status_container[worker_name] = (
@@ -1451,6 +1521,7 @@ class OrchestratorCore:
                         )
                         self._read_failures.succeeded(worker_name, STATUS_READ)
         except Exception as exc:
+            self._record_gate_attempt(worker_name, "status", container, now)
             self._log_read_failure(worker_name, STATUS_READ, exc)
             return
         try:
@@ -1458,6 +1529,7 @@ class OrchestratorCore:
             poller_o = getattr(self._host, "poll_offline_read", None)
             if callable(starter_o) and callable(poller_o):
                 result_o = poller_o(starter_o(container.container_id))
+                self._record_gate_attempt(worker_name, "offline", container, now)
                 if result_o is not None:
                     items = tuple(result_o)
                     self._gate_offline[worker_name] = items
@@ -1475,6 +1547,9 @@ class OrchestratorCore:
                     if reader_o is None:
                         continue
                     result_o2 = reader_o(container.container_id)
+                    self._record_gate_attempt(
+                        worker_name, "offline", container, now
+                    )
                     if result_o2 is None:
                         return
                     items2 = tuple(result_o2)
@@ -1485,6 +1560,7 @@ class OrchestratorCore:
                     self._read_failures.succeeded(worker_name, OFFLINE_READ)
                     break
         except Exception as exc:
+            self._record_gate_attempt(worker_name, "offline", container, now)
             self._log_read_failure(worker_name, OFFLINE_READ, exc)
             return
 
@@ -1665,6 +1741,11 @@ class OrchestratorCore:
         call may still have changed the container.
         """
         self._cycle_action_statuses.pop(worker_name, None)
+        # A Docker start/stop may have flipped the container's state, so the
+        # throttled background gate must re-read at once instead of waiting
+        # out its interval on the old state's gate.
+        self._gate_last_read.pop((worker_name, "status"), None)
+        self._gate_last_read.pop((worker_name, "offline"), None)
         if action == "start":
             self._host.start(container_id)
         else:
@@ -1682,8 +1763,13 @@ class OrchestratorCore:
 
         The command changes the Worker's Intake, so this cycle's fresh
         status of it is dropped first, whether the command lands or not.
+        The throttled background gate is also released so the next cycle
+        re-reads the new Intake at once instead of waiting out its
+        interval on the old Intake.
         """
         self._cycle_action_statuses.pop(worker_name, None)
+        self._gate_last_read.pop((worker_name, "status"), None)
+        self._gate_last_read.pop((worker_name, "offline"), None)
         getattr(self._host, command)(container_id, request_id, expect_repo)
 
     def _start_action_command_read(
@@ -3221,9 +3307,11 @@ class OrchestratorCore:
     ) -> None:
         """Forget caches and in-flights for gone or recreated Workers."""
         alive: dict[str, str] = {}
+        alive_state: dict[str, str] = {}
         for worker_name, matches in grouped.items():
             if len(matches) == 1:
                 alive[worker_name] = matches[0].container_id
+                alive_state[worker_name] = matches[0].docker_state
         for worker_name in list(self._gate_status):
             if alive.get(worker_name) != self._gate_status_container.get(
                 worker_name
@@ -3252,6 +3340,31 @@ class OrchestratorCore:
             offline_thread = self._offline_threads[worker_name]
             if alive.get(worker_name) != offline_thread.container_id:
                 self._offline_threads.pop(worker_name, None)
+        for key in list(self._gate_last_read):
+            worker_name, _kind = key
+            _last_at, last_container = self._gate_last_read[key]
+            if alive.get(worker_name) != last_container:
+                self._gate_last_read.pop(key, None)
+        # A container that flips running<->stopped under the same id
+        # carries a new gate: drop the old state's caches and throttle so
+        # the next pump re-reads at once instead of reusing a stale gate.
+        for worker_name, state in alive_state.items():
+            if self._gate_last_docker_state.get(worker_name) != state:
+                if worker_name in self._gate_last_docker_state:
+                    self._gate_status.pop(worker_name, None)
+                    self._gate_status_container.pop(worker_name, None)
+                    self._gate_offline.pop(worker_name, None)
+                    self._gate_offline_container.pop(worker_name, None)
+                    self._status_reads_in_flight.pop(worker_name, None)
+                    self._offline_reads_in_flight.pop(worker_name, None)
+                    self._status_threads.pop(worker_name, None)
+                    self._offline_threads.pop(worker_name, None)
+                    self._gate_last_read.pop((worker_name, "status"), None)
+                    self._gate_last_read.pop((worker_name, "offline"), None)
+                self._gate_last_docker_state[worker_name] = state
+        for worker_name in list(self._gate_last_docker_state):
+            if worker_name not in alive_state:
+                self._gate_last_docker_state.pop(worker_name, None)
 
     def _start_gate_read(
         self, kind: str, worker_name: str, container: DiscoveredContainer
@@ -3264,8 +3377,12 @@ class OrchestratorCore:
                 try:
                     read_id = starter(container.container_id)
                 except Exception as exc:
+                    self._record_gate_attempt(
+                        worker_name, "status", container, now
+                    )
                     self._log_read_failure(worker_name, STATUS_READ, exc)
                     return
+                self._record_gate_attempt(worker_name, "status", container, now)
                 self._status_reads_in_flight[worker_name] = _GateReadInFlight(
                     read_id=read_id,
                     container_id=container.container_id,
@@ -3290,6 +3407,7 @@ class OrchestratorCore:
 
             holder.thread = threading.Thread(daemon=True, target=_run)
             self._status_threads[worker_name] = holder
+            self._record_gate_attempt(worker_name, "status", container, now)
             holder.thread.start()
             return
         starter_off = getattr(self._host, "start_offline_read", None)
@@ -3297,8 +3415,12 @@ class OrchestratorCore:
             try:
                 read_id = starter_off(container.container_id)
             except Exception as exc:
+                self._record_gate_attempt(
+                    worker_name, "offline", container, now
+                )
                 self._log_read_failure(worker_name, OFFLINE_READ, exc)
                 return
+            self._record_gate_attempt(worker_name, "offline", container, now)
             self._offline_reads_in_flight[worker_name] = _GateReadInFlight(
                 read_id=read_id,
                 container_id=container.container_id,
@@ -3331,6 +3453,7 @@ class OrchestratorCore:
 
         holder_off.thread = threading.Thread(daemon=True, target=_run_off)
         self._offline_threads[worker_name] = holder_off
+        self._record_gate_attempt(worker_name, "offline", container, now)
         holder_off.thread.start()
 
     def _poll_gate_read(
@@ -3455,16 +3578,23 @@ class OrchestratorCore:
             grouped.setdefault(container.worker_name, []).append(container)
         self._drop_stale_gate_state(grouped)
         self._drop_stale_action_state(grouped)
+        now = self._now()
         for worker_name, matches in grouped.items():
             if len(matches) != 1:
                 continue
             container = matches[0]
             if worker_name not in self._status_reads_in_flight:
                 if worker_name not in self._status_threads:
-                    self._start_gate_read("status", worker_name, container)
+                    if self._gate_read_due(
+                        worker_name, "status", container, now
+                    ):
+                        self._start_gate_read("status", worker_name, container)
             if worker_name not in self._offline_reads_in_flight:
                 if worker_name not in self._offline_threads:
-                    self._start_gate_read("offline", worker_name, container)
+                    if self._gate_read_due(
+                        worker_name, "offline", container, now
+                    ):
+                        self._start_gate_read("offline", worker_name, container)
             self._poll_gate_read("status", worker_name, container)
             self._poll_gate_read("offline", worker_name, container)
 
