@@ -120,6 +120,31 @@ def test_drain_stopped_demand_rotates_zero_uncovered_victim() -> None:
     assert len(core.drains_in_progress) == 0
 
 
+def test_equal_priority_rotation_drains_idle_victim() -> None:
+    """An idle running Worker rotates at equal Priority when its slot is needed."""
+    host = FakeHost([running("low"), running("high")])
+    host.set_queue_items("high", [QueueItem("org/repo", 1)])
+    host.set_queue_items("low", [])
+    core = make_core(host, utc())
+    select_all(core, ["low", "high"])
+    core.set_priority("high", 50)
+    core.set_priority("low", 50)
+    core.cycle()
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    stop_external(host, "high")
+    core.cycle()
+    assert core.drains_in_progress == ("low",)
+    views = core.drain_views
+    assert len(views) == 1
+    assert views[0].victim == "low"
+    assert views[0].successor == "high"
+    assert views[0].kind == "rotation"
+    core.cycle()
+    assert "c-low" in host.stop_calls
+    assert "c-high" in host.start_calls
+
+
 def test_unknown_queue_victim_is_not_drained() -> None:
     """A running Worker with unknown Queue Count is treated as busy."""
     host = FakeHost([running("low"), running("high")])

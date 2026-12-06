@@ -220,6 +220,43 @@ def test_restart_paused_resumes_when_successor_needs_nothing(
     store2.close()
 
 
+def test_restart_paused_rotates_at_equal_priority_when_victim_idle(
+    tmp_path: FsPath,
+) -> None:
+    """An idle victim still rotates after restart when Priorities are equal."""
+    state_file = tmp_path / "state.db"
+    host = FakeHost([running("low"), running("high")])
+    host.set_queue_items("high", [QueueItem("org/repo", 1)])
+    host.set_queue_items("low", [])
+    current, clock = make_clock(utc())
+    store = StateStore(state_file, clock=clock)
+    core = OrchestratorCore(host, store)
+    core.cycle()
+    for name in ("low", "high"):
+        core.set_selected(name, True)
+    core.set_priority("high", 50)
+    core.set_priority("low", 50)
+    core.cycle()
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    stop_external(host, "high")
+    core.cycle()
+    assert core.drains_in_progress == ("low",)
+    assert core.drain_views[0].kind == "rotation"
+    store.close()
+
+    restarted, store2, _ = restart(host, state_file, utc(13))
+    restarted.cycle()
+    assert restarted.drains_in_progress == ("low",)
+    restarted.cycle()
+    by_container = {c.worker_name: c.docker_state for c in host.discover()}
+    assert by_container["low"] == "stopped"
+    assert by_container["high"] == "running"
+    assert len(restarted.drains_in_progress) == 0
+    assert_limit_safety(restarted, host)
+    store2.close()
+
+
 def test_restart_exited_starts_successor(tmp_path: FsPath) -> None:
     """An exited victim frees the slot: B starts when it still has Demand."""
     state_file = tmp_path / "state.db"

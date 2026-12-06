@@ -113,8 +113,35 @@ def test_cancel_when_successor_unselected() -> None:
 
 
 def test_cancel_when_priority_change_outranks_successor() -> None:
-    # Victim empty stays at zero Uncovered even after it outranks the successor,
-    # isolating the Priority reason from victim demand.
+    # Busy victim keeps Uncovered Demand, isolating the Priority reason:
+    # a preemption Drain is cancelled once the victim outranks the successor.
+    host = FakeHost([running("low"), running("high")])
+    host.set_queue_items("high", [QueueItem("org/repo", 2)])
+    host.set_queue_items("low", [QueueItem("org/repo", 1)])
+    core = make_core(host, utc())
+    select_all(core, ["low", "high"])
+    core.set_priority("high", 90)
+    core.set_priority("low", 10)
+    core.cycle()
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    stop_external(host, "high")
+    core.cycle()
+    assert core.drains_in_progress == ("low",)
+    assert core.drain_views[0].kind == "preemption"
+    operation_id = core.drain_views[0].operation_id
+    core.set_priority("low", 95)
+    core.cycle()
+    assert len(core.drains_in_progress) == 0
+    assert any(c == "c-low" for c, _, _ in host.contract_resume_calls)
+    cancelled = [e for e in core.operation_entries() if e.outcome == "cancelled"]
+    assert operation_id in {e.operation_id for e in cancelled}
+    assert any(e.reason.get("cause") == "priority-changed" for e in cancelled)
+
+
+def test_rotation_survives_priority_change_when_victim_idle() -> None:
+    # Idle victim stays at zero Uncovered Demand: a rotation Drain ignores
+    # Priority, so outranking the successor must not cancel it.
     host = FakeHost([running("low"), running("high")])
     host.set_queue_items("high", [QueueItem("org/repo", 1)])
     host.set_queue_items("low", [])
@@ -128,14 +155,19 @@ def test_cancel_when_priority_change_outranks_successor() -> None:
     stop_external(host, "high")
     core.cycle()
     assert core.drains_in_progress == ("low",)
+    assert core.drain_views[0].kind == "rotation"
     operation_id = core.drain_views[0].operation_id
     core.set_priority("low", 95)
     core.cycle()
-    assert len(core.drains_in_progress) == 0
-    assert any(c == "c-low" for c, _, _ in host.contract_resume_calls)
     cancelled = [e for e in core.operation_entries() if e.outcome == "cancelled"]
-    assert operation_id in {e.operation_id for e in cancelled}
-    assert any(e.reason.get("cause") == "priority-changed" for e in cancelled)
+    assert not any(
+        e.operation_id == operation_id and e.reason.get("cause") == "priority-changed"
+        for e in cancelled
+    )
+    assert not any(c == "c-low" for c, _, _ in host.contract_resume_calls)
+    # The rotation converges: victim Docker-stopped, successor started.
+    assert "c-low" in host.stop_calls
+    assert "c-high" in host.start_calls
 
 
 def test_unselect_running_victim_cancels_with_resume() -> None:
