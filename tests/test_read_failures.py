@@ -452,17 +452,17 @@ def test_repeated_failure_logs_once_per_cause_and_recovery(
         core.cycle()
     assert len(read_records(caplog, logging.WARNING, "status read")) == 1
     host.status_read_errors["solo"] = HostError("unavailable", "bang")
-    current[0] = current[0] + timedelta(seconds=301)
+    current[0] = current[0] + timedelta(seconds=601)
     for _ in range(3):
         core.cycle()
     assert len(read_records(caplog, logging.WARNING, "status read")) == 2
     host.status_read_errors.clear()
-    current[0] = current[0] + timedelta(seconds=301)
+    current[0] = current[0] + timedelta(seconds=601)
     for _ in range(3):
         core.cycle()
     assert len(read_records(caplog, logging.INFO, "status read")) == 1
     host.status_read_errors["solo"] = HostError("unavailable", "bang")
-    current[0] = current[0] + timedelta(seconds=301)
+    current[0] = current[0] + timedelta(seconds=601)
     core.cycle()
     assert len(read_records(caplog, logging.WARNING, "status read")) == 3
 

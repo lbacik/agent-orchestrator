@@ -67,13 +67,16 @@ PROBE_REFRESH_SECONDS = 120.0
 # Budget for one background gate read (status or Offline Read); a hung
 # read stays unknown past its budget and is never read as healthy.
 GATE_BUDGET_SECONDS = 60.0
-# Minimum interval between background gate reads of one Worker. Running
-# and stopped selected Workers are re-read at most every 60 s, in line
-# with the allocation cadence; unselected Workers are re-read less often
+# Minimum interval between background gate reads of one Worker. A
+# selected running Worker is re-read at most every 60 s, in line with
+# the allocation cadence; a selected stopped Worker is re-read at most
+# every 120 s, in line with the Probe cadence, since each read costs a
+# short-lived container. Unselected Workers are re-read every 10 min
 # since RUN never acts on them and the panel tolerates a staler gate.
 # A failed read backs off by the same interval instead of retrying at once.
 GATE_REFRESH_SECONDS = 60.0
-GATE_UNSELECTED_REFRESH_SECONDS = 300.0
+GATE_STOPPED_REFRESH_SECONDS = 120.0
+GATE_UNSELECTED_REFRESH_SECONDS = 600.0
 # Budget for one background action-candidate read (status or command); a hung
 # read postpones only that action past its budget and is never guessed.
 ACTION_BUDGET_SECONDS = 60.0
@@ -492,6 +495,11 @@ class OrchestratorCore:
         assert old_settings is not None
         old = old_settings.selected
         self._store.set_selected(worker_name, selected)
+        if selected and not old:
+            # A newly selected Worker is read at once in the next cycle
+            # instead of waiting out the unselected interval.
+            self._gate_last_read.pop((worker_name, "status"), None)
+            self._gate_last_read.pop((worker_name, "offline"), None)
         self._log_operator(
             worker_name=worker_name,
             action="selection",
@@ -1411,15 +1419,21 @@ class OrchestratorCore:
                 return None
         return offline
 
-    def _gate_interval_for(self, worker_name: str) -> float:
+    def _gate_interval_for(
+        self, worker_name: str, docker_state: str | None = None
+    ) -> float:
         """Return the gate re-read interval for one Worker.
 
-        Selected Workers are re-read at least every minute, in line with
-        the allocation cadence; unselected Workers are re-read less often
-        since RUN never acts on them.
+        A selected running Worker is re-read at most every minute, in
+        line with the allocation cadence; a selected stopped Worker is
+        re-read at most every 120 s, in line with the Probe cadence;
+        unselected Workers are re-read every 10 min since RUN never acts
+        on them.
         """
         settings = self._store.get_worker(worker_name)
         if settings is not None and settings.selected:
+            if docker_state == "stopped":
+                return GATE_STOPPED_REFRESH_SECONDS
             return GATE_REFRESH_SECONDS
         return GATE_UNSELECTED_REFRESH_SECONDS
 
@@ -1445,7 +1459,9 @@ class OrchestratorCore:
         if last_container != container.container_id:
             return True
         elapsed = (now - last_at).total_seconds()
-        return elapsed >= self._gate_interval_for(worker_name)
+        return elapsed >= self._gate_interval_for(
+            worker_name, container.docker_state
+        )
 
     def _record_gate_attempt(
         self,
