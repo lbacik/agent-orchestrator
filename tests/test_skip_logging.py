@@ -181,3 +181,19 @@ def test_start_skip_logged_again_after_worker_runs_and_stops() -> None:
     core.cycle()
     core.cycle()
     assert skips(core, "solo").count("no-uncovered-demand") == 2
+
+
+def test_stopped_worker_without_demand_does_not_flip_skip() -> None:
+    """A stopped Worker with no Uncovered Demand logs one skip, not a flip."""
+    host = FakeHost([container("a", "running"), container("b", "stopped")])
+    host.set_queue_items("a", [])
+    host.set_queue_items("b", [])
+    host.status_reads_finish_next_cycle = True
+    core = make_core(host)
+    core.set_selected("a", True)
+    core.set_selected("b", True)
+    run_with_limit_one(core)
+    for _ in range(6):
+        core.cycle()
+    assert "status-pending" not in skips(core, "b")
+    assert skips(core, "b").count("no-uncovered-demand") == 1
