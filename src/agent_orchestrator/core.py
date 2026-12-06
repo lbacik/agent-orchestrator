@@ -678,24 +678,68 @@ class OrchestratorCore:
                 self._run_stopped.discard(worker_name)
                 self._store.clear_start(worker_name)
                 continue
-            settings = self._store.get_worker(worker_name)
-            started_at = settings.last_start_at if settings is not None else None
-            if started_at is None:
+            # Only judge a fresh exit observed as a running -> stopped
+            # transition on the same container. An exit that happened while
+            # RUN was off is already stopped in the previous snapshot, so it
+            # is not judged when RUN comes on.
+            if previous is None:
                 continue
-            start_moment = started_at
-            if start_moment.tzinfo is None:
-                from datetime import timezone as _tz
-                start_moment = start_moment.replace(tzinfo=_tz.utc)
-            current_moment = now
-            if current_moment.tzinfo is None:
-                from datetime import timezone as _tz2
-                current_moment = current_moment.replace(tzinfo=_tz2.utc)
-            elapsed = (current_moment - start_moment).total_seconds()
+            before = previous.get(worker_name, [])
+            if len(before) != 1:
+                continue
+            prev_container = before[0]
+            if prev_container.docker_state != "running":
+                continue
+            if prev_container.container_id != stopped.container_id:
+                continue
+            code = stopped.exit_code
+            # A clean exit (code 0) is an operator stop, not an early crash.
+            if code == 0:
+                self._store.clear_start(worker_name)
+                continue
+            settings = self._store.get_worker(worker_name)
+            recorded_at = settings.last_start_at if settings is not None else None
+            elapsed: float | None = None
+            if (
+                stopped.started_at is not None
+                and stopped.finished_at is not None
+            ):
+                started_moment = stopped.started_at
+                finished_moment = stopped.finished_at
+                if started_moment.tzinfo is None:
+                    from datetime import timezone as _tz3
+                    started_moment = started_moment.replace(tzinfo=_tz3.utc)
+                if finished_moment.tzinfo is None:
+                    from datetime import timezone as _tz4
+                    finished_moment = finished_moment.replace(tzinfo=_tz4.utc)
+                elapsed = (finished_moment - started_moment).total_seconds()
+            elif stopped.finished_at is not None and recorded_at is not None:
+                start_moment = recorded_at
+                if start_moment.tzinfo is None:
+                    from datetime import timezone as _tz
+                    start_moment = start_moment.replace(tzinfo=_tz.utc)
+                finished_moment = stopped.finished_at
+                if finished_moment.tzinfo is None:
+                    from datetime import timezone as _tz5
+                    finished_moment = finished_moment.replace(tzinfo=_tz5.utc)
+                elapsed = (finished_moment - start_moment).total_seconds()
+            elif recorded_at is not None:
+                start_moment = recorded_at
+                if start_moment.tzinfo is None:
+                    from datetime import timezone as _tz
+                    start_moment = start_moment.replace(tzinfo=_tz.utc)
+                current_moment = now
+                if current_moment.tzinfo is None:
+                    from datetime import timezone as _tz2
+                    current_moment = current_moment.replace(tzinfo=_tz2.utc)
+                elapsed = (current_moment - start_moment).total_seconds()
+            if elapsed is None:
+                continue
             if elapsed < 0:
                 continue
             if elapsed >= EARLY_EXIT_SECONDS:
+                self._store.clear_start(worker_name)
                 continue
-            code = stopped.exit_code
             message = stopped.exit_error
             if message is None or not message:
                 message = (
@@ -1380,6 +1424,8 @@ class OrchestratorCore:
                         capabilities=item.capabilities,
                         exit_code=item.exit_code,
                         exit_error=item.exit_error,
+                        started_at=item.started_at,
+                        finished_at=item.finished_at,
                     )
                 )
             else:

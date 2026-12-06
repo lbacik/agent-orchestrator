@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 import threading
@@ -36,6 +37,50 @@ DOCKER_STOP_GRACE_SECONDS = 10.0
 
 QUEUE_CAPABILITY = "queue"
 """The Operator Capability that advertises ``queue list`` (contract 1.3)."""
+
+
+def _parse_docker_time(value: object) -> datetime | None:
+    """Parse a ``docker inspect`` ``StartedAt``/``FinishedAt`` timestamp.
+
+    Docker renders zero time as ``0001-01-01T00:00:00Z`` (a running
+    container has no ``FinishedAt``); that parses as ``None``. Fractional
+    seconds may carry nanoseconds, which are truncated to microseconds for
+    ``datetime.fromisoformat``. Unparseable values are ``None`` so a odd
+    daemon reply never breaks discovery.
+    """
+    if not isinstance(value, str) or not value or value.startswith("0001-01-01"):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # Truncate nanoseconds to microseconds for fromisoformat.
+    if "." in text:
+        dot = text.find(".")
+        plus = text.find("+", dot)
+        minus = text.find("-", dot)
+        sep = -1
+        if plus != -1 and minus != -1:
+            sep = plus if plus < minus else minus
+        elif plus != -1:
+            sep = plus
+        else:
+            sep = minus
+        if sep != -1:
+            fraction = text[dot + 1 : sep]
+            rest = text[sep:]
+        else:
+            fraction = text[dot + 1 :]
+            rest = ""
+        if len(fraction) > 6:
+            fraction = fraction[:6]
+        text = text[: dot + 1] + fraction + rest
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _producer_reason(details: object) -> str:
@@ -411,21 +456,86 @@ class DockerContractHost:
         for instance in fleet.instances:
             self._fleet_by_id[instance.container_id] = instance
         supported = str(CONTRACT_MAJOR)
+        pending: list[contract_client.Instance] = [
+            instance for instance in fleet.instances if instance.contract == supported
+        ]
+        details = self._inspect_exit_details(
+            [instance.container_id for instance in pending]
+        )
         rows: list[DiscoveredContainer] = []
-        for instance in fleet.instances:
-            if instance.contract != supported:
-                continue
+        for instance in pending:
             docker_state = "running" if instance.state == "running" else "stopped"
+            exit_code: int | None = None
+            started_at: datetime | None = None
+            finished_at: datetime | None = None
+            detail = details.get(instance.container_id)
+            if detail is not None:
+                exit_code, started_at, finished_at = detail
+                if docker_state == "running":
+                    # A running container has no exit; keep only its start.
+                    exit_code = None
+                    finished_at = None
             rows.append(
                 DiscoveredContainer(
                     container_id=instance.container_id,
                     worker_name=instance.name,
                     engine=instance.backend,
                     docker_state=docker_state,  # type: ignore[arg-type]
+                    exit_code=exit_code,
+                    started_at=started_at,
+                    finished_at=finished_at,
                 )
             )
         rows.sort(key=lambda row: (row.worker_name, row.container_id))
         return rows
+
+    def _inspect_exit_details(
+        self, container_ids: list[str]
+    ) -> dict[str, tuple[int | None, datetime | None, datetime | None]]:
+        """Return exit details from ``docker inspect`` by container id.
+
+        Maps each id to ``(exit code, started at, finished at)`` from its
+        ``State``. Any failure (missing binary, daemon error, unreadable
+        output) yields an empty map so discovery still returns the
+        Inventory without exit details.
+        """
+        if not container_ids:
+            return {}
+        try:
+            completed = subprocess.run(
+                [self._docker, "inspect", *container_ids],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except Exception:
+            return {}
+        if completed.returncode != 0:
+            return {}
+        try:
+            entries = json.loads(completed.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            return {}
+        if not isinstance(entries, list):
+            return {}
+        result: dict[str, tuple[int | None, datetime | None, datetime | None]] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            raw_id = entry.get("Id")
+            container_id = raw_id if isinstance(raw_id, str) and raw_id else None
+            if container_id is None:
+                continue
+            state = entry.get("State")
+            if not isinstance(state, dict):
+                continue
+            raw_code = state.get("ExitCode")
+            exit_code = raw_code if isinstance(raw_code, int) else None
+            started_at = _parse_docker_time(state.get("StartedAt"))
+            finished_at = _parse_docker_time(state.get("FinishedAt"))
+            result[container_id] = (exit_code, started_at, finished_at)
+        return result
 
     def _note_docker_state(self, container_id: str, state: str) -> None:
         """Optimistically update the cached Fleet state after start/stop."""
