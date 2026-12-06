@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import uuid
 from collections.abc import Callable, Generator, Sequence
+from pathlib import Path
 
 import pytest
 
@@ -19,7 +21,47 @@ REQUIRE_DOCKER_ENV = "REQUIRE_DOCKER"
 STUB_PRODUCER_IMAGE_ENV = "STUB_PRODUCER_IMAGE"
 """Environment variable overriding the stub-producer image under test."""
 
-DEFAULT_STUB_PRODUCER_IMAGE = "stub-producer:ci"
+_PINNED_CONTRACT_REF_RE = re.compile(r'agent-operator-contract@(v[0-9][0-9.]*)"')
+"""Pinned contract ref in ``pyproject.toml``, parsed the way CI does."""
+
+
+def pinned_contract_ref(pyproject_path: Path | None = None) -> str | None:
+    """Return the pinned agent-operator-contract ref (for example ``v1.4.0``).
+
+    The ref is parsed from ``pyproject.toml`` the same way
+    ``.github/workflows/ci.yml`` does, so the default stub-producer tag
+    tracks the pin. Returns ``None`` when the pin cannot be read.
+    """
+    path = (
+        pyproject_path
+        if pyproject_path is not None
+        else Path(__file__).resolve().parent.parent / "pyproject.toml"
+    )
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = _PINNED_CONTRACT_REF_RE.search(text)
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def default_stub_producer_image(pyproject_path: Path | None = None) -> str:
+    """Return the default stub-producer image tag for the pinned contract.
+
+    The tag carries the pinned contract ref (for example
+    ``stub-producer:v1.4.0``) so a stale local ``stub-producer:ci`` is never
+    used silently: a missing versioned tag skips with a message naming the
+    tag to build. An explicit ``STUB_PRODUCER_IMAGE`` override still wins.
+    """
+    ref = pinned_contract_ref(pyproject_path)
+    if ref is None:
+        return "stub-producer:ci"
+    return f"stub-producer:{ref}"
+
+
+DEFAULT_STUB_PRODUCER_IMAGE = default_stub_producer_image()
 """Stub-producer image used when the environment does not override it."""
 
 STUB_REPOSITORY = "example-owner/example-repo"
@@ -45,7 +87,12 @@ def pytest_runtest_makereport(
 
 
 def require_stub_image() -> str:
-    """Return the stub-producer image, skipping without Docker or the image."""
+    """Return the stub-producer image, skipping without Docker or the image.
+
+    A missing versioned default tag skips with the pinned contract ref and
+    the tag to build, so a stale local image is never mistaken for a product
+    failure. An explicit ``STUB_PRODUCER_IMAGE`` override still wins.
+    """
     if shutil.which("docker") is None:
         pytest.skip("no docker executable available")
     probe = subprocess.run(
@@ -64,6 +111,22 @@ def require_stub_image() -> str:
         timeout=10,
     )
     if inspect_image.returncode != 0:
+        pinned = pinned_contract_ref()
+        if pinned is not None and image == f"stub-producer:{pinned}":
+            pytest.skip(
+                f"stub-producer image {image!r} not built "
+                f"for pinned contract {pinned!r}; build it with: "
+                f"git clone --depth 1 --branch {pinned} "
+                "https://github.com/lbacik/agent-operator-contract "
+                "<contract-dir> && docker build "
+                "-f <contract-dir>/stub-producer/Dockerfile "
+                f"-t {image!r} <contract-dir>"
+            )
+        if pinned is not None:
+            pytest.skip(
+                f"stub-producer image {image!r} not built "
+                f"(pinned contract {pinned!r})"
+            )
         pytest.skip(f"stub-producer image {image!r} not built")
     return image
 
