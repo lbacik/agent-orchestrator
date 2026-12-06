@@ -3,11 +3,11 @@
 # so the sandbox repository's own
 # `docs/agents/simple-coding-agent-profile.yml` is never read.
 #
-# It is the sandbox's profile with the operator hold (../hold/hold.sh,
-# mounted at /etc/acceptance/hold.sh) in front of `setup`, and a
-# `setup_timeout` above the hold's 1200 s ceiling.
+# It is the sandbox's profile with the park (../park/park.sh, mounted at
+# /etc/acceptance/park.sh) in front of `setup`, and a `setup_timeout`
+# above the park's 1200 s ceiling.
 
-setup: "sh /etc/acceptance/hold.sh 1200 && uv sync"
+setup: "sh /etc/acceptance/park.sh 1200 && uv sync"
 check:
   - "uv run pytest"
 base_branch: main

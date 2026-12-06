@@ -32,7 +32,7 @@ the word of the program under test alone.
 | `coding-agent/Dockerfile` | Builds the acceptance coding-agent image from coding-agent's reference deployment image, retargeted at one sandbox repository. |
 | `coding-agent/workflow.yml`, `coding-agent/project-profile.yml` | The acceptance Workflow Configuration and Project Profile of `acceptance-a` and `acceptance-b`. |
 | `simple-coding-agent/profile.yml` | The acceptance repository profile of `acceptance-s`. |
-| `hold/hold.sh` | The operator hold both acceptance profiles run before setup. |
+| `park/park.sh` | Parks each claimed task; both acceptance profiles run it before setup. |
 | `.env.example` | Settings and secrets; copy to `.env` (git-ignored). |
 | `fixtures.py` | `preflight`, `check`, `setup` and `teardown` of fixture issues. |
 | `record.py` | Opens and closes a scenario window and collects its evidence. |
@@ -49,31 +49,31 @@ have disjoint Demand:
 | `acceptance-b` | coding-agent | `lbacik/coding-agent-sandbox-b` | `agent:implement` |
 | `acceptance-s` | simple-coding-agent | `lbacik/simple-coding-agent-sandbox` | `ready-for-agent` |
 
-### The operator hold
+### Parked tasks
 
 How long a model works on a task can't be controlled, and a Drain
-scenario needs an Attempt in progress. So every acceptance Worker holds
+scenario needs an Attempt in progress. So every acceptance Worker parks
 each claimed task, before any model call, until the operator releases it.
-The Workers run acceptance profiles instead of their sandboxes' own:
-coding-agent's Workflow Configuration supplies its Project Profile
-(`target.profile`), and simple-coding-agent reads its profile from
-`PROFILE_PATH`. Both profiles run `hold/hold.sh` before the real setup
-command:
+A parked task is not a Hold: the Worker's Intake stays open. The Workers
+run acceptance profiles instead of their sandboxes' own: coding-agent's
+Workflow Configuration supplies its Project Profile (`target.profile`),
+and simple-coding-agent reads its profile from `PROFILE_PATH`. Both
+profiles run `park/park.sh` before the real setup command:
 
 - coding-agent: in `bootstrap`, which the `preflight` (`check-readiness`)
   step runs right after the Claim;
 - simple-coding-agent: in `setup`, before the baseline check.
 
-While held, the Worker is `active` with a `current_attempt`, so `stop`
-closes its Intake and leaves it `pending_stop`, as on any Attempt in
-progress. `release <worker>` (below) writes `/tmp/acceptance-release` in
-the container. The task then goes on, and every later task of that
-container runs at once. A reset creates fresh containers, so every
-scenario starts held again.
+While its task is parked, the Worker is `active` with a
+`current_attempt`, so `stop` closes its Intake and leaves it
+`pending_stop`, as on any Attempt in progress. `release <worker>`
+(below) writes `/tmp/acceptance-release` in the container. The task then
+goes on, and every later task of that container runs at once. A reset creates fresh containers, so every
+scenario starts parked again.
 
-With no release, the hold fails after 20 minutes: coding-agent ends the
+With no release, the park fails after 20 minutes: coding-agent ends the
 Attempt `unfinished` (with `ready-for-human`), and simple-coding-agent
-reports a failed setup. Release every held Worker before a reset.
+reports a failed setup. Release every parked task before a reset.
 
 ## Prerequisites
 
@@ -99,7 +99,9 @@ reports a failed setup. Release every held Worker before a reset.
 - An Orchestrator build with `queue list` and the Probe (contract 1.3).
 - The sandbox repositories' own profiles are not read: the acceptance
   profiles copy their commands, so keep them in step when a sandbox's
-  profile changes.
+  profile changes. Likewise `coding-agent/workflow.yml` copies the
+  reference Workflow Configuration at `CODING_AGENT_REF`: compare it with
+  the new reference file when the ref changes.
 
 ## One-time host setup
 
@@ -135,7 +137,7 @@ rec() { uv run python -m acceptance.record "$1" --run "$RUN" --scenario "$2"; }
 release() { dc exec "$1" touch /tmp/acceptance-release; }
 ```
 
-`release <worker>` lets a held task go on (see "The operator hold").
+`release <worker>` lets a parked task go on (see "Parked tasks").
 
 Keep notes of anything unusual in `acceptance/runs/$RUN/notes.md`.
 
@@ -162,8 +164,8 @@ A scenario starts with every Worker stopped, its Intake open and no
 fixture issue of an earlier scenario left open (a leftover issue would be
 claimed in the next scenario). Teardown closes the run's fixtures so far
 and reports any Worker that is busy or needs attention; Intake is durable
-on the Worker's state volume, so a fresh volume resets it. A Worker still
-held is `BUSY`: `release` it and let it finish first.
+on the Worker's state volume, so a fresh volume resets it. A Worker with
+a parked task is `BUSY`: `release` it and let it finish first.
 
 ```sh
 fx teardown --run "$RUN"   # must exit 0 and print no BUSY or NEEDS ATTENTION
@@ -194,8 +196,8 @@ by Worker name.
 
 Running limit 1. A runs idle, with no task of its own, while stopped B
 has 1 eligible issue, read through a Probe. RUN drains A, runs `docker
-stop` A once it is `paused`, observes `exited` and starts B. No hold is
-needed: an idle A pauses as soon as its Intake closes.
+stop` A once it is `paused`, observes `exited` and starts B. Nothing is
+parked on A: an idle A pauses as soon as its Intake closes.
 
 Panel: select `acceptance-a` and `acceptance-b`, both Priority 50; Running
 limit 1; RUN STOPPED.
@@ -207,8 +209,8 @@ limit 1; RUN STOPPED.
 4. Switch RUN on. Within a Probe cadence (2 minutes) the log shows the
    Probe of B counting 1 and a rotation Drain of A for B; RUN runs `docker
    stop` A, then starts B.
-5. Wait until `af status acceptance-b` shows `active` (held on its fixture
-   issue), then `rec stop 1-rotation-probe`.
+5. Wait until `af status acceptance-b` shows `active` (its fixture issue
+   parked), then `rec stop 1-rotation-probe`.
 6. `release acceptance-b` and let B finish before the next reset.
 
 Expected: one Operation with `drain` A (`rotation`, successor B) →
@@ -221,14 +223,14 @@ Reset. Panel as in scenario 1.
 
 1. `fx setup --run "$RUN" --scenario 2a-restart-active`.
 2. `rec start 2a-restart-active`.
-3. `dc start acceptance-a`; wait until it is `active` (held on its
-   fixture issue).
+3. `dc start acceptance-a`; wait until it is `active` (its fixture issue
+   parked).
 4. Switch RUN on and wait until the panel shows the Drain of A in progress
    and `af status acceptance-a` shows an `orch-` `pending_stop`.
-5. While A is still held: `dc restart orchestrator`.
+5. While A's task is still parked: `dc restart orchestrator`.
 6. After the restart the panel shows the Drain in progress since the
    command's `created_at`. `release acceptance-a`, then wait until A
-   finishes, is stopped, and B is started and `active` (held).
+   finishes, is stopped, and B is started and `active` (parked).
 7. `rec stop 2a-restart-active`, then `release acceptance-b`.
 
 Expected: after the restart, one Operation with the recovered `drain` A
@@ -240,13 +242,13 @@ Reset. Panel as in scenario 1.
 
 1. `fx setup --run "$RUN" --scenario 2b-restart-paused`.
 2. `rec start 2b-restart-paused`.
-3. `dc start acceptance-a`; wait until it is `active` (held).
+3. `dc start acceptance-a`; wait until it is `active` (parked).
 4. Switch RUN on and wait until the Drain of A is in progress.
 5. `dc stop orchestrator`, so RUN can't act while A finishes.
 6. `release acceptance-a`; wait until `af status acceptance-a` shows
    `paused` with no current Attempt.
 7. `dc start orchestrator`. RUN runs `docker stop` A, confirms `exited`
-   and starts B. Wait until B is `active` (held).
+   and starts B. Wait until B is `active` (parked).
 8. `rec stop 2b-restart-paused`, then `release acceptance-b`.
 
 Expected: as in 2a.
@@ -257,16 +259,17 @@ Reset. Panel as in scenario 1.
 
 1. `fx setup --run "$RUN" --scenario 3-stop-during-drain`.
 2. `rec start 3-stop-during-drain`.
-3. `dc start acceptance-a`; wait until it is `active` (held).
+3. `dc start acceptance-a`; wait until it is `active` (parked).
 4. Switch RUN on and wait until the Drain of A is in progress.
 5. Switch RUN to STOPPED.
 6. Check `af status acceptance-a`: Intake `open`. Wait one minute.
 7. `rec stop 3-stop-during-drain`.
+8. `release acceptance-a` and let it finish its task before the next
+   reset.
 
 Expected: one Operation with `drain` A → `resume` A (`resumed`) → `drain`
 cancelled (`run-stopped`); no container stopped; A's newest
 `stop`/`resume` is RUN's `orch-` `resume` and its Intake is open.
-`release acceptance-a` and let it finish its task before the next reset.
 
 ### 4. Hold from the CLI (`4-cli-hold`)
 
@@ -306,28 +309,29 @@ instance's page.
 ### 6. Degraded simple-coding-agent (`6-degraded-simple-coding-agent`)
 
 simple-coding-agent has no `queue` yet, so RUN never starts it; started by
-hand it occupies a slot, a lowered limit drains it, and a raised limit
-cancels the Drain.
+hand it counts against the Running limit, a lowered limit drains it, and
+a raised limit cancels the Drain.
 
 Reset. Panel: select `acceptance-s` (Priority 50), unselect `acceptance-a`
 and `acceptance-b`; Running limit 2; RUN STOPPED.
 
-A simple-coding-agent that never started has no readable status, so RUN
-would skip it as `gate-unknown` before it reads the queue. Start S once
-with no task first. Keep it running for 2 minutes: RUN puts a Worker that
-stopped within 2 minutes of its start in backoff.
+On fresh volumes S is an Unstarted Worker, but simple-coding-agent (v0.9.5)
+answers no Offline Read before its first start, so S's Gate would be
+unknown and RUN would skip it as `gate-unknown` before it reads the
+queue. Start S once with no task first. Keep it running for 2 minutes:
+RUN puts a Worker that stopped within 2 minutes of its start in backoff.
 
 1. `dc start acceptance-s`; wait until `af status acceptance-s` shows
    `idle` and 2 minutes have passed, then `dc stop acceptance-s`.
 2. `fx setup --run "$RUN" --scenario 6-degraded-simple-coding-agent`.
 3. `rec start 6-degraded-simple-coding-agent`.
 4. Switch RUN on. The log shows a `skip` of S with `queue-unknown`.
-5. `dc start acceptance-a`: unselected and idle, it holds one slot that RUN
-   never frees.
+5. `dc start acceptance-a`: unselected and idle, it counts against the
+   Running limit, and RUN never stops it.
 6. `dc start acceptance-s`; wait until `af status acceptance-s` shows
-   `active` on its fixture issue (held).
+   `active` on its fixture issue (parked).
 7. Set the Running limit to 1: RUN drains S (a limit Drain), which stays in
-   progress while S is held.
+   progress while S's task is parked.
 8. Set the Running limit back to 2: RUN cancels the Drain with `resume`.
 9. Wait one minute, then `rec stop 6-degraded-simple-coding-agent`.
 10. `release acceptance-s` and let it finish before the teardown.

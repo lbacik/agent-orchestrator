@@ -6,9 +6,9 @@
 #   acceptance-s  simple-coding-agent  -> lbacik/simple-coding-agent-sandbox
 #
 # Separate repositories give A and B disjoint Demand. Each Worker has its
-# own state volume. Every Worker runs an acceptance Project Profile instead
-# of its sandbox's own, which holds each claimed task before any model call
-# until the operator releases it (hold/hold.sh, README.md). The Workers
+# own state volume. Every Worker runs an acceptance profile instead of its
+# sandbox's own, which parks each claimed task before any model call until
+# the operator releases it (park/park.sh, README.md). The Workers
 # are only created here (`docker compose create`); the Orchestrator and the
 # runbook start and stop them. No Worker restarts on its own
 # (`restart: "no"`), so nothing fights the Orchestrator.
@@ -96,7 +96,7 @@ services:
         TARGET_REPOSITORY: lbacik/coding-agent-sandbox
       additional_contexts:
         deployment: service:coding-agent-deployment
-        hold: ./hold
+        park: ./park
     image: acceptance-coding-agent-a:${CODING_AGENT_REF:-v0.5.9}
     labels:
       <<: *contract-labels
@@ -113,7 +113,7 @@ services:
         TARGET_REPOSITORY: lbacik/coding-agent-sandbox-b
       additional_contexts:
         deployment: service:coding-agent-deployment
-        hold: ./hold
+        park: ./park
     image: acceptance-coding-agent-b:${CODING_AGENT_REF:-v0.5.9}
     labels:
       <<: *contract-labels
@@ -155,7 +155,7 @@ services:
     volumes:
       - data-s:/data
       - ./simple-coding-agent/profile.yml:/etc/acceptance/profile.yml:ro
-      - ./hold/hold.sh:/etc/acceptance/hold.sh:ro
+      - ./park/park.sh:/etc/acceptance/park.sh:ro
 
   # The Orchestrator under test on the loopback port. Its state volume
   # survives `docker compose restart orchestrator` (scenario 2).

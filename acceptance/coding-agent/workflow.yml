@@ -4,17 +4,18 @@
 # keeping its prompts/ and skill-policy.json.
 #
 # It is the reference `implement` Workflow at the pinned CODING_AGENT_REF
-# with three changes, so the gate's Drain scenarios hold an Attempt in
+# with three changes, so the gate's Drain scenarios keep an Attempt in
 # progress for as long as the operator needs (#78):
 #
 # - `target.profile` supplies ./project-profile.yml, whose `bootstrap`
-#   runs the operator hold before `uv sync --frozen`;
+#   parks the task (../park/park.sh) before `uv sync --frozen`;
 # - a `preflight` (`check-readiness`) step before `process` runs that
 #   `bootstrap` after the Claim and before any model call;
-# - `worker.command-timeout-seconds` sits above the hold's ceiling.
+# - `worker.command-timeout-seconds` sits above the park's ceiling.
 #
 # `target.repository` is set per Worker at build time. The `review`
-# Workflow is left out: the acceptance Workers run only `implement`.
+# Workflow is left out: the acceptance Workers run only `implement`. Keep
+# the rest in step with the reference file when CODING_AGENT_REF changes.
 
 version: 4
 
