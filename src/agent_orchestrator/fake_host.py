@@ -216,6 +216,8 @@ class FakeHost:
                                 container.container_id,
                                 f"Fake early exit: {container.container_id}.",
                             ),
+                            started_at=container.started_at,
+                            finished_at=container.finished_at,
                         )
                     )
             self._containers = crashed
@@ -318,6 +320,8 @@ class FakeHost:
                         capabilities=capabilities,
                         exit_code=container.exit_code,
                         exit_error=container.exit_error,
+                        started_at=container.started_at,
+                        finished_at=container.finished_at,
                     )
                 )
             else:
@@ -602,7 +606,12 @@ class FakeHost:
             self.crash_errors.pop(container_id, None)
 
     def simulate_exit(
-        self, container_id: str, exit_code: int = 1, error: str | None = None
+        self,
+        container_id: str,
+        exit_code: int = 1,
+        error: str | None = None,
+        started_at: datetime | None = None,
+        finished_at: datetime | None = None,
     ) -> None:
         """Flip one running container to stopped with an exit code."""
         message = error if error is not None else f"Fake exit: {container_id}."
@@ -618,6 +627,12 @@ class FakeHost:
                         capabilities=container.capabilities,
                         exit_code=exit_code,
                         exit_error=message,
+                        started_at=started_at
+                        if started_at is not None
+                        else container.started_at,
+                        finished_at=finished_at
+                        if finished_at is not None
+                        else container.finished_at,
                     )
                 )
             else:
@@ -671,6 +686,7 @@ class FakeHost:
                             engine=container.engine,
                             docker_state="running",
                             capabilities=container.capabilities,
+                            started_at=container.started_at,
                         )
                     )
                 else:
@@ -745,6 +761,8 @@ class FakeHost:
                             engine=container.engine,
                             docker_state="stopped",
                             capabilities=container.capabilities,
+                            started_at=container.started_at,
+                            finished_at=container.finished_at,
                         )
                     )
                 else:

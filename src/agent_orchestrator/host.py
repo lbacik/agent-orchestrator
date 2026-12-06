@@ -59,6 +59,8 @@ class DiscoveredContainer:
     capabilities: tuple[str, ...] = ("queue",)
     exit_code: int | None = None
     exit_error: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 @dataclass(frozen=True)
