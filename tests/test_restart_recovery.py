@@ -457,3 +457,70 @@ def test_restarted_limit_keeps_uncovered_when_queues_known(
     assert "a: Uncovered Demand 0" in format_entry_text(recovered[0])
     assert_limit_safety(restarted, host)
     store2.close()
+
+
+def test_restarted_rotation_waits_for_successor_probe(
+    tmp_path: FsPath,
+) -> None:
+    """A recovered rotation Drain waits while the successor Queue is unknown."""
+    state_file = tmp_path / "state.db"
+    host = rotation_host()
+    core, store, _ = rotation_core(host, state_file, utc())
+    core.cycle()
+    assert core.drains_in_progress == ("low",)
+    store.close()
+
+    host.hold_probes = True
+    restarted, store2, _ = restart(host, state_file, utc(13))
+    restarted.cycle()
+    assert restarted.drains_in_progress == ("low",)
+    restarted.cycle()
+    # Probe still held: successor Uncovered Demand unknown, so the
+    # recovered Drain waits instead of cancelling with resume.
+    assert restarted.drains_in_progress == ("low",)
+    cancelled = [
+        entry
+        for entry in restarted.operation_entries()
+        if entry.outcome == "cancelled"
+    ]
+    assert cancelled == []
+    assert host.get_intake("low") == "closed"
+    assert "c-low" not in host.stop_calls
+    assert host.contract_resume_calls == []
+    assert_limit_safety(restarted, host)
+    store2.close()
+
+
+def test_orphaned_paused_victim_waits_for_successor_probe(
+    tmp_path: FsPath,
+) -> None:
+    """A paused orphan without a Drain waits while successor Queues are unknown."""
+    state_file = tmp_path / "state2.db"
+    host = FakeHost([running("low"), stopped("high")])
+    host.set_queue_items("low", [])
+    host.set_queue_items("high", [QueueItem("org/repo", 2)])
+    _, clock = make_clock(utc())
+    store = StateStore(state_file, clock=clock)
+    core = OrchestratorCore(host, store)
+    core.cycle()
+    for name in ("low", "high"):
+        core.set_selected(name, True)
+    core.set_priority("high", 90)
+    core.set_priority("low", 10)
+    core.set_running_limit(2)
+    core.set_run_enabled(True)
+    core.cycle()
+    assert core.drains_in_progress == ()
+    # Pause low outside any Drain: orphan with RUN-owned closed Intake.
+    host.request_stop(
+        "c-low", "orch-abc123def456", host.repository_for("low")
+    )
+    assert host.get_intake("low") == "closed"
+    host.hold_probes = True
+    core.cycle()
+    core.cycle()
+    # Successor Probe held: unknown demand is not "no demand", so no resume.
+    assert host.get_intake("low") == "closed"
+    assert host.contract_resume_calls == []
+    assert core.drains_in_progress == ()
+    store.close()

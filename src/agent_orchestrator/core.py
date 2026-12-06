@@ -1996,14 +1996,16 @@ class OrchestratorCore:
         if successor_settings is None or not successor_settings.selected:
             return "successor-unselected"
         need = uncovered.get(drain.successor)
-        if need is None or len(need) == 0:
+        if need is None:
+            return None
+        if len(need) == 0:
             return "successor-no-uncovered-demand"
         victim_settings = self._store.get_worker(drain.victim)
         if victim_settings is None or not victim_settings.selected:
             return "victim-unselected"
         victim_uncovered = uncovered.get(drain.victim)
         if victim_uncovered is None:
-            return "victim-unknown"
+            return None
         if len(victim_uncovered) == 0:
             return None
         if drain.kind == "rotation":
@@ -2431,8 +2433,12 @@ class OrchestratorCore:
 
     def _successor_still_needs_slot(
         self, drain: _Drain, now: datetime
-    ) -> bool:
-        """Return True when the successor still has Uncovered Demand."""
+    ) -> bool | None:
+        """Return True when the successor still has Uncovered Demand.
+
+        Unknown Queue Counts are not a fresh read: return None so the
+        caller waits instead of resuming or Docker-stopping.
+        """
         try:
             _grouped, ranked_names, uncovered = self._ranking_snapshot(now)
         except Exception:
@@ -2440,7 +2446,9 @@ class OrchestratorCore:
         if drain.successor not in ranked_names:
             return False
         need = uncovered.get(drain.successor)
-        return need is not None and len(need) > 0
+        if need is None:
+            return None
+        return len(need) > 0
 
     def _persist_and_send_stop(
         self,
@@ -2769,8 +2777,11 @@ class OrchestratorCore:
                 continue
             victim_priority = priorities.get(worker_name, 50)
             victim_uncovered = uncovered.get(worker_name)
-            victim_idle = victim_uncovered is not None and len(victim_uncovered) == 0
+            if victim_uncovered is None:
+                continue
+            victim_idle = len(victim_uncovered) == 0
             needs_successor = False
+            unknown_successor = False
             for successor_name in ranked_names:
                 if successor_name == worker_name:
                     continue
@@ -2784,13 +2795,18 @@ class OrchestratorCore:
                 if self._attention_reason(successor_name) is not None:
                     continue
                 need = uncovered.get(successor_name)
-                if need is None or len(need) == 0:
+                if need is None:
+                    unknown_successor = True
+                    continue
+                if len(need) == 0:
                     continue
                 if not victim_idle and victim_priority >= priorities.get(successor_name, 50):
                     continue
                 needs_successor = True
                 break
             if needs_successor:
+                continue
+            if unknown_successor:
                 continue
             operation_id = uuid.uuid4().hex
             self._persist_and_send_resume(
@@ -3713,8 +3729,12 @@ class OrchestratorCore:
         victim = victim_matches[0]
         successor = successor_matches[0]
         # If the successor no longer has Uncovered Demand, resume the victim
-        # instead of rotating: the slot is no longer needed.
-        if not self._successor_still_needs_slot(drain, self._now()):
+        # instead of rotating: the slot is no longer needed. An unknown
+        # Queue Count is not such a read: wait for the successor's Probe.
+        still_needs = self._successor_still_needs_slot(drain, self._now())
+        if still_needs is None:
+            return
+        if not still_needs:
             self._persist_and_send_resume(
                 drain.victim,
                 victim.container_id,
