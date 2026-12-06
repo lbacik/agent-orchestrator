@@ -109,7 +109,7 @@ def test_hold_closed_with_no_stop_is_hold() -> None:
     core.set_running_limit(1)
     core.set_run_enabled(True)
     host.set_intake("solo", "closed")
-    current[0] = utc() + timedelta(seconds=61)
+    current[0] = utc() + timedelta(seconds=121)
     core.cycle()
     core.cycle()
     assert "c-solo" not in host.start_calls
@@ -201,7 +201,7 @@ def test_needs_attention_retained_no_action() -> None:
     core2.set_running_limit(1)
     core2.set_run_enabled(True)
     host2.set_retained_attempt("solo", "att-9")
-    current2[0] = utc() + timedelta(seconds=61)
+    current2[0] = utc() + timedelta(seconds=121)
     core2.cycle()
     core2.cycle()
     assert "c-solo" not in host2.start_calls
@@ -225,7 +225,7 @@ def test_needs_attention_unfinished_offline_no_start() -> None:
     core.set_running_limit(1)
     core.set_run_enabled(True)
     host.set_unfinished_attempt("solo", "att-u")
-    current[0] = utc() + timedelta(seconds=61)
+    current[0] = utc() + timedelta(seconds=121)
     core.cycle()
     core.cycle()
     assert "c-solo" not in host.start_calls

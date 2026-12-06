@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from agent_orchestrator.core import (
     GATE_REFRESH_SECONDS,
+    GATE_STOPPED_REFRESH_SECONDS,
     GATE_UNSELECTED_REFRESH_SECONDS,
     OrchestratorCore,
 )
@@ -62,27 +63,30 @@ def make_core(
 
 
 def test_selected_gate_reads_at_most_every_60_seconds() -> None:
-    """An idle selected Worker is not re-read every cycle."""
+    """An idle selected running Worker is not re-read every cycle."""
     host = FakeHost([running("alpha")])
     core, current = make_core(host, utc())
+    assert len(host.status_reads) == 1
+    assert len(host.attempt_reads) == 1
     core.set_selected("alpha", True)
     core.cycle()
-    assert len(host.status_reads) == 1
-    assert len(host.attempt_reads) == 1
+    # Selecting makes the Gate due at once in the next cycle.
+    assert len(host.status_reads) == 2
+    assert len(host.attempt_reads) == 2
 
-    core.cycle()
-    assert len(host.status_reads) == 1
-    assert len(host.attempt_reads) == 1
-
-    current[0] = utc() + timedelta(seconds=30)
-    core.cycle()
-    assert len(host.status_reads) == 1
-    assert len(host.attempt_reads) == 1
-
-    current[0] = utc() + timedelta(seconds=int(GATE_REFRESH_SECONDS) + 1)
     core.cycle()
     assert len(host.status_reads) == 2
     assert len(host.attempt_reads) == 2
+
+    current[0] = utc() + timedelta(seconds=30)
+    core.cycle()
+    assert len(host.status_reads) == 2
+    assert len(host.attempt_reads) == 2
+
+    current[0] = utc() + timedelta(seconds=int(GATE_REFRESH_SECONDS) + 1)
+    core.cycle()
+    assert len(host.status_reads) == 3
+    assert len(host.attempt_reads) == 3
 
 
 def test_unselected_gate_reads_less_often_than_selected() -> None:
@@ -132,14 +136,16 @@ def test_failed_gate_read_backs_off_instead_of_retrying_at_once() -> None:
     assert core._gate_unknown("solo") is True
 
 
-def test_selected_failed_gate_read_backs_off_for_60_seconds() -> None:
-    """A selected Worker's failed read is retried after a minute, not at once."""
+def test_selected_failed_gate_read_backs_off_for_120_seconds() -> None:
+    """A selected stopped Worker's failed read is retried after 2 min, not at once."""
     host = FakeHost([stopped("solo")])
     core, current = make_core(host, utc())
     core.set_selected("solo", True)
     host.fail_offline_attempts.add("c-solo")
     host.status_read_errors["solo"] = HostError("unavailable", "boom")
-    current[0] = utc() + timedelta(seconds=int(GATE_REFRESH_SECONDS) + 1)
+    current[0] = utc() + timedelta(
+        seconds=int(GATE_STOPPED_REFRESH_SECONDS) + 1
+    )
     core.cycle()
     assert core._gate_unknown("solo") is False
     assert len(host.status_reads) == 2
@@ -149,7 +155,9 @@ def test_selected_failed_gate_read_backs_off_for_60_seconds() -> None:
     assert len(host.status_reads) == 2
     assert len(host.attempt_reads) == 2
 
-    current[0] = current[0] + timedelta(seconds=int(GATE_REFRESH_SECONDS) + 1)
+    current[0] = current[0] + timedelta(
+        seconds=int(GATE_STOPPED_REFRESH_SECONDS) + 1
+    )
     core.cycle()
     assert len(host.status_reads) == 3
     assert len(host.attempt_reads) == 3
@@ -162,13 +170,14 @@ def test_docker_state_flip_rereads_at_once() -> None:
     core, current = make_core(host, utc())
     core.set_selected("alpha", True)
     core.cycle()
-    assert len(host.status_reads) == 1
+    # Selecting makes the Gate due at once in the next cycle.
+    assert len(host.status_reads) == 2
 
     host.remove_container("c-alpha")
     host.add_container(stopped("alpha"))
     core.cycle()
-    assert len(host.status_reads) == 2
-    assert len(host.attempt_reads) == 2
+    assert len(host.status_reads) == 3
+    assert len(host.attempt_reads) == 3
     _ = current
 
 
@@ -185,7 +194,43 @@ def test_closed_intake_hold_appears_after_refresh_not_before() -> None:
     core.cycle()
     rows = {row.worker_name: row for row in core.worker_rows()}
     assert rows["solo"].status_headline != "Hold"
-    current[0] = utc() + timedelta(seconds=int(GATE_REFRESH_SECONDS) + 1)
+    current[0] = utc() + timedelta(
+        seconds=int(GATE_STOPPED_REFRESH_SECONDS) + 1
+    )
     core.cycle()
     rows = {row.worker_name: row for row in core.worker_rows()}
     assert rows["solo"].status_headline == "Hold"
+
+
+def test_selected_stopped_reads_at_most_every_120_seconds() -> None:
+    """A selected stopped Worker is re-read at most every 120 s."""
+    assert int(GATE_STOPPED_REFRESH_SECONDS) == 120
+    host = FakeHost([stopped("solo")])
+    core, current = make_core(host, utc())
+    core.set_selected("solo", True)
+    core.cycle()
+    assert len(host.status_reads) == 2
+    assert len(host.attempt_reads) == 2
+    for _ in range(119):
+        current[0] = current[0] + timedelta(seconds=1)
+        core.cycle()
+        assert len(host.status_reads) == 2
+        assert len(host.attempt_reads) == 2
+    current[0] = current[0] + timedelta(seconds=1)
+    core.cycle()
+    assert len(host.status_reads) == 3
+    assert len(host.attempt_reads) == 3
+
+
+def test_selecting_unselected_makes_gate_due_at_once() -> None:
+    """Selecting an unselected Worker re-reads its Gate next cycle."""
+    host = FakeHost([stopped("solo")])
+    core, current = make_core(host, utc())
+    assert len(host.status_reads) == 1
+    current[0] = utc() + timedelta(seconds=10)
+    core.cycle()
+    assert len(host.status_reads) == 1
+    core.set_selected("solo", True)
+    core.cycle()
+    assert len(host.status_reads) == 2
+    assert len(host.attempt_reads) == 2
