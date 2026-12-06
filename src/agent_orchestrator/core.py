@@ -2004,7 +2004,9 @@ class OrchestratorCore:
         victim_uncovered = uncovered.get(drain.victim)
         if victim_uncovered is None:
             return "victim-unknown"
-        if drain.kind == "rotation" and len(victim_uncovered) != 0:
+        if len(victim_uncovered) == 0:
+            return None
+        if drain.kind == "rotation":
             return "victim-has-uncovered-demand"
         victim_priority = priorities.get(drain.victim, 50)
         successor_priority = priorities.get(drain.successor, 50)
@@ -2239,6 +2241,8 @@ class OrchestratorCore:
         untracked.sort(key=lambda item: (item[2], item[0]))
         for victim_name, request_id, started_at, victim_container in untracked:
             victim_priority = priorities.get(victim_name, 50)
+            victim_uncovered = uncovered.get(victim_name)
+            victim_idle = victim_uncovered is not None and len(victim_uncovered) == 0
             best: str | None = None
             for successor_name in ranked_names:
                 if successor_name in used_successors:
@@ -2261,7 +2265,7 @@ class OrchestratorCore:
                 if need is None or len(need) == 0:
                     continue
                 successor_priority = priorities.get(successor_name, 50)
-                if victim_priority >= successor_priority:
+                if not victim_idle and victim_priority >= successor_priority:
                     continue
                 best = successor_name
                 break
@@ -2764,6 +2768,8 @@ class OrchestratorCore:
             if orch is None:
                 continue
             victim_priority = priorities.get(worker_name, 50)
+            victim_uncovered = uncovered.get(worker_name)
+            victim_idle = victim_uncovered is not None and len(victim_uncovered) == 0
             needs_successor = False
             for successor_name in ranked_names:
                 if successor_name == worker_name:
@@ -2780,7 +2786,7 @@ class OrchestratorCore:
                 need = uncovered.get(successor_name)
                 if need is None or len(need) == 0:
                     continue
-                if victim_priority >= priorities.get(successor_name, 50):
+                if not victim_idle and victim_priority >= priorities.get(successor_name, 50):
                     continue
                 needs_successor = True
                 break
@@ -2898,9 +2904,11 @@ class OrchestratorCore:
     def _run_rotations(self, now: datetime) -> None:
         """Progress Drains in parallel, then converge slots with Drains.
 
-        A stopped selected Worker with Uncovered Demand preempts the
-        lowest-Priority running Worker of strictly lower Priority through
-        a Drain; equal Priority never preempts. Workers whose Queue Count
+        A stopped selected Worker with Uncovered Demand drains an idle
+        running Worker (zero Uncovered Demand) at any Priority through
+        a rotation Drain, and preempts a busy running Worker of strictly
+        lower Priority through a preemption Drain; equal Priority never
+        preempts. Workers whose Queue Count
         is unknown are treated as busy and are never drained. An excess
         over the Running limit (lowered limit or manual start) Drains
         idle Workers first, then lowest Priority, never unselected ones.
@@ -3873,7 +3881,8 @@ class OrchestratorCore:
     def _create_drains(self, now: datetime) -> None:
         """Start Drains for stopped Workers with Uncovered Demand.
 
-        Rotation drains idle victims (zero Uncovered Demand); preemption
+        Rotation drains idle victims (zero Uncovered Demand) at any Priority;
+        preemption
         drains the lowest-Priority running Worker of strictly lower
         Priority even when it has Uncovered Demand. Equal Priority never
         preempts. Unknown Queue Counts are never drained.
@@ -3959,7 +3968,7 @@ class OrchestratorCore:
                 if victim_uncovered is None:
                     continue
                 victim_priority = priorities.get(victim_name, 50)
-                if victim_priority >= successor_priority:
+                if len(victim_uncovered) != 0 and victim_priority >= successor_priority:
                     continue
                 candidates.append(
                     (
