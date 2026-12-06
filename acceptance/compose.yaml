@@ -73,19 +73,19 @@ services:
   # the deployment image through a `service:` build context.
   coding-agent-base:
     build:
-      context: https://github.com/lbacik/coding-agent.git#${CODING_AGENT_REF:-v0.5.9}
-    image: acceptance-coding-agent-base:${CODING_AGENT_REF:-v0.5.9}
+      context: https://github.com/lbacik/coding-agent.git#${CODING_AGENT_REF:-v0.5.10}
+    image: acceptance-coding-agent-base:${CODING_AGENT_REF:-v0.5.10}
     scale: 0
 
   coding-agent-deployment:
     build:
-      context: https://github.com/lbacik/coding-agent.git#${CODING_AGENT_REF:-v0.5.9}
+      context: https://github.com/lbacik/coding-agent.git#${CODING_AGENT_REF:-v0.5.10}
       dockerfile: docker/deployment/Dockerfile
       args:
         BASE_IMAGE: coding-agent-base
       additional_contexts:
         coding-agent-base: service:coding-agent-base
-    image: acceptance-coding-agent-deployment:${CODING_AGENT_REF:-v0.5.9}
+    image: acceptance-coding-agent-deployment:${CODING_AGENT_REF:-v0.5.10}
     scale: 0
 
   acceptance-a:
@@ -97,7 +97,7 @@ services:
       additional_contexts:
         deployment: service:coding-agent-deployment
         park: ./park
-    image: acceptance-coding-agent-a:${CODING_AGENT_REF:-v0.5.9}
+    image: acceptance-coding-agent-a:${CODING_AGENT_REF:-v0.5.10}
     labels:
       <<: *contract-labels
       io.github.lbacik.agent-operator.instance: acceptance-a
@@ -114,7 +114,7 @@ services:
       additional_contexts:
         deployment: service:coding-agent-deployment
         park: ./park
-    image: acceptance-coding-agent-b:${CODING_AGENT_REF:-v0.5.9}
+    image: acceptance-coding-agent-b:${CODING_AGENT_REF:-v0.5.10}
     labels:
       <<: *contract-labels
       io.github.lbacik.agent-operator.instance: acceptance-b
