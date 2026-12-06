@@ -4933,21 +4933,32 @@ class OrchestratorCore:
             )
             if override is not None:
                 headline, detail, next_step = override
-            intake_state = "closed" if worker_name in self._run_closed else "open"
-            # Refresh from the host when the worker is tracked as RUN-closed:
-            # a single status read keeps the table accurate without polling
-            # every row. Untracked workers are shown as open.
+            # The Intake column shows the last known Intake state: RUN knows
+            # when it closed the Intake itself, a Hold means the last gate
+            # read was closed, otherwise the cached gate status decides.
+            # Unknown when the gate was never read.
+            try:
+                cached_intake = self._read_intake(matches[0].container_id)
+            except Exception:
+                cached_intake = "unknown"
             if worker_name in self._run_closed:
-                try:
-                    fresh_intake = self._read_intake(matches[0].container_id)
-                except Exception:
-                    fresh_intake = intake_state
+                if cached_intake == "open":
+                    # Intake was reopened outside the cancellation path;
+                    # drop the stale RUN-closed marker.
+                    self._run_closed.discard(worker_name)
+                    intake_state = "open"
                 else:
-                    intake_state = fresh_intake
-                    if fresh_intake == "open":
-                        # Intake was reopened outside the cancellation path;
-                        # drop the stale RUN-closed marker.
-                        self._run_closed.discard(worker_name)
+                    # RUN closed the Intake; a still-unread gate stays closed
+                    # because RUN knows what it did.
+                    intake_state = "closed"
+            elif cached_intake in ("open", "closed"):
+                intake_state = cached_intake
+            elif self._is_hold(worker_name):
+                # Defensive: a Hold means the last known gate was closed,
+                # even if the cache for this container is gone.
+                intake_state = "closed"
+            else:
+                intake_state = "unknown"
             if intake_state == "closed":
                 if "Intake is closed" not in detail:
                     detail = f"{detail} Intake is closed."
