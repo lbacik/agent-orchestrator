@@ -2239,7 +2239,28 @@ class OrchestratorCore:
         }
         used_victims = {drain.victim for drain in self._drains.values()}
         untracked.sort(key=lambda item: (item[2], item[0]))
+        try:
+            reconcile_entries = self._store.list_operations()
+        except Exception:
+            reconcile_entries = []
+        newest_drain_by_request: dict[str, OperationEntry] = {}
+        for reconcile_entry in reconcile_entries:
+            if reconcile_entry.action != "drain":
+                continue
+            reconcile_reason = reconcile_entry.reason
+            if not isinstance(reconcile_reason, dict):
+                continue
+            reconcile_rid = reconcile_reason.get("request_id")
+            if not isinstance(reconcile_rid, str):
+                continue
+            newest_drain_by_request[reconcile_rid] = reconcile_entry
         for victim_name, request_id, started_at, victim_container in untracked:
+            newest_drain = newest_drain_by_request.get(request_id)
+            if newest_drain is not None and newest_drain.outcome in (
+                "cancelled",
+                "superseded",
+            ):
+                continue
             victim_priority = priorities.get(victim_name, 50)
             victim_uncovered = uncovered.get(victim_name)
             victim_idle = victim_uncovered is not None and len(victim_uncovered) == 0
@@ -2282,6 +2303,8 @@ class OrchestratorCore:
                 for entry in reversed(entries):
                     if entry.action != "drain":
                         continue
+                    if entry.outcome != "draining":
+                        continue
                     reason = entry.reason
                     if not isinstance(reason, dict):
                         continue
@@ -2314,6 +2337,8 @@ class OrchestratorCore:
                     entries2 = []
                 for entry in reversed(entries2):
                     if entry.action != "drain":
+                        continue
+                    if entry.outcome != "draining":
                         continue
                     reason2 = entry.reason
                     if not isinstance(reason2, dict):
@@ -2381,6 +2406,8 @@ class OrchestratorCore:
                 entries3 = []
             for entry3 in reversed(entries3):
                 if entry3.action != "drain":
+                    continue
+                if entry3.outcome != "draining":
                     continue
                 reason3 = entry3.reason
                 if not isinstance(reason3, dict):

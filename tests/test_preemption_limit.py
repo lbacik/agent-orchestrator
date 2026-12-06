@@ -185,6 +185,56 @@ def test_raising_limit_cancels_with_resume() -> None:
     assert any(e.reason.get("cause") == "limit-raised" for e in cancelled)
 
 
+def test_cancelled_limit_drain_is_not_recovered_on_stale_status() -> None:
+    """A cancelled limit Drain is not rebuilt when the Worker still shows it."""
+    host = FakeHost([running("a"), running("b")])
+    for name in ["a", "b"]:
+        host.set_queue_items(name, [QueueItem("org/repo", 1)])
+    core = make_core(host, utc())
+    select_all(core, ["a", "b"])
+    core.set_priority("a", 10)
+    core.set_priority("b", 20)
+    core.set_running_limit(2)
+    core.set_run_enabled(True)
+    core.cycle()
+    host.start_attempt("a", "att-1")
+    host.start_attempt("b", "att-1")
+    core.set_running_limit(1)
+    core.cycle()
+    assert list(core.drains_in_progress) == ["a"]
+    assert host.contract_stop_calls != []
+    request_id = host.contract_stop_calls[-1][1]
+    core.set_running_limit(2)
+    core.cycle()
+    assert len(core.drains_in_progress) == 0
+    assert len(host.contract_resume_calls) == 1
+    # The Worker has not applied the resume yet: its status still shows
+    # the old `pending_stop` that RUN has just cancelled.
+    host._pending_stop["a"] = request_id
+    host.set_intake("a", "closed")
+    host.set_instance_state("a", "draining")
+    resumes_before = len(host.contract_resume_calls)
+    drains_before = len(
+        [e for e in core.operation_entries() if e.action == "drain"]
+    )
+    core.cycle()
+    assert len(core.drains_in_progress) == 0
+    assert len(host.contract_resume_calls) == resumes_before
+    assert (
+        len([e for e in core.operation_entries() if e.action == "drain"])
+        == drains_before
+    )
+    recovered = [
+        e
+        for e in core.operation_entries()
+        if e.action == "drain"
+        and e.outcome == "draining"
+        and e.reason.get("request_id") == request_id
+        and e.reason.get("recovered") is True
+    ]
+    assert recovered == []
+
+
 def test_manual_start_over_limit_converged_by_drain() -> None:
     """A manual docker start over the limit is converged back by Drains."""
     host = FakeHost([running("a"), stopped("b")])
