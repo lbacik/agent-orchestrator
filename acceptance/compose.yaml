@@ -6,9 +6,12 @@
 #   acceptance-s  simple-coding-agent  -> lbacik/simple-coding-agent-sandbox
 #
 # Separate repositories give A and B disjoint Demand. Each Worker has its
-# own state volume. The Workers are only created here (`docker compose
-# create`); the Orchestrator and the runbook start and stop them. No Worker
-# restarts on its own (`restart: "no"`), so nothing fights the Orchestrator.
+# own state volume. Every Worker runs an acceptance Project Profile instead
+# of its sandbox's own, which holds each claimed task before any model call
+# until the operator releases it (hold/hold.sh, README.md). The Workers
+# are only created here (`docker compose create`); the Orchestrator and the
+# runbook start and stop them. No Worker restarts on its own
+# (`restart: "no"`), so nothing fights the Orchestrator.
 #
 # Secrets come from acceptance/.env (git-ignored, see .env.example), which
 # Compose reads for interpolation. Values are never written in this file.
@@ -93,6 +96,7 @@ services:
         TARGET_REPOSITORY: lbacik/coding-agent-sandbox
       additional_contexts:
         deployment: service:coding-agent-deployment
+        hold: ./hold
     image: acceptance-coding-agent-a:${CODING_AGENT_REF:-v0.5.9}
     labels:
       <<: *contract-labels
@@ -109,6 +113,7 @@ services:
         TARGET_REPOSITORY: lbacik/coding-agent-sandbox-b
       additional_contexts:
         deployment: service:coding-agent-deployment
+        hold: ./hold
     image: acceptance-coding-agent-b:${CODING_AGENT_REF:-v0.5.9}
     labels:
       <<: *contract-labels
@@ -120,7 +125,10 @@ services:
   # simple-coding-agent's production image at SIMPLE_CODING_AGENT_REF. It
   # has no `queue` capability yet, so the Orchestrator shows its Queue Count
   # as unknown (scenario 6). Its upstream compose restarts it
-  # `unless-stopped`; here it must not restart on its own.
+  # `unless-stopped`; here it must not restart on its own. Its optional
+  # model settings have no value here, so one missing from acceptance/.env
+  # stays unset in the container: simple-coding-agent refuses an empty
+  # MODEL_AUTH_MODE.
   acceptance-s:
     build:
       context: https://github.com/lbacik/simple-coding-agent.git#${SIMPLE_CODING_AGENT_REF:-v0.9.5}
@@ -137,14 +145,17 @@ services:
     environment:
       GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN in acceptance/.env}
       TARGET_REPO: lbacik/simple-coding-agent-sandbox
-      META_API_KEY: ${META_API_KEY:-}
-      MODEL_BASE_URL: ${MODEL_BASE_URL:-}
-      MODEL_AUTH_MODE: ${MODEL_AUTH_MODE:-}
-      MODEL_API_KEY: ${MODEL_API_KEY:-}
-      MODEL_NAME: ${MODEL_NAME:-}
+      META_API_KEY:
+      MODEL_BASE_URL:
+      MODEL_AUTH_MODE:
+      MODEL_API_KEY:
+      MODEL_NAME:
       POLL_INTERVAL: ${SIMPLE_CODING_AGENT_POLL_INTERVAL:-60}
+      PROFILE_PATH: /etc/acceptance/profile.yml
     volumes:
       - data-s:/data
+      - ./simple-coding-agent/profile.yml:/etc/acceptance/profile.yml:ro
+      - ./hold/hold.sh:/etc/acceptance/hold.sh:ro
 
   # The Orchestrator under test on the loopback port. Its state volume
   # survives `docker compose restart orchestrator` (scenario 2).

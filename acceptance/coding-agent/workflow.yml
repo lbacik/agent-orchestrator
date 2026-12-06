@@ -1,0 +1,107 @@
+# The acceptance Workflow Configuration (`version: 4`) of acceptance-a and
+# acceptance-b. It replaces the reference deployment's
+# /etc/coding-agent/workflow.yml in the acceptance images (./Dockerfile),
+# keeping its prompts/ and skill-policy.json.
+#
+# It is the reference `implement` Workflow at the pinned CODING_AGENT_REF
+# with three changes, so the gate's Drain scenarios hold an Attempt in
+# progress for as long as the operator needs (#78):
+#
+# - `target.profile` supplies ./project-profile.yml, whose `bootstrap`
+#   runs the operator hold before `uv sync --frozen`;
+# - a `preflight` (`check-readiness`) step before `process` runs that
+#   `bootstrap` after the Claim and before any model call;
+# - `worker.command-timeout-seconds` sits above the hold's ceiling.
+#
+# `target.repository` is set per Worker at build time. The `review`
+# Workflow is left out: the acceptance Workers run only `implement`.
+
+version: 4
+
+target:
+  kind: github
+  repository: lbacik/coding-agent-sandbox
+  base-branch: main
+  token-env: GITHUB_TOKEN
+  profile: project-profile.yml
+
+models:
+  sonnet:
+    provider: anthropic
+    model: claude-sonnet-5
+    endpoint: messages
+    effort: medium
+    api-key-env: ANTHROPIC_API_KEY
+    prices-usd-per-mtok: {input: 2.00, output: 10.00, cache-read: 0.20, cache-write: 2.50}
+    context-window-tokens: 1000000
+    context-threshold-tokens: 80000
+    output-cap-tokens: 32000
+
+skills:
+  - source: git+https://github.com/mattpocock/skills.git
+    ref: 3cca18b368ae95cdbdebbff572ccafa662551015
+    include: [implement, tdd, code-review, codebase-design]
+
+worker:
+  poll-interval-seconds: 60
+  shutdown-grace-seconds: 30
+  command-timeout-seconds: 1500
+
+workflows:
+
+  implement:
+    model: sonnet
+    input:
+      type: issue
+      label: agent:implement
+      exclude: [ready-for-human, wontfix]
+      skip-open-agent-pr: true
+    limits:
+      cost-usd: 20
+      effective-tokens: 4000000
+      tool-calls: 600
+      wall-clock-minutes: 60
+    max-parallel-subagents: 2
+    outcomes:
+      blocked: {labels: [ready-for-human]}
+      unfinished: {labels: [ready-for-human]}
+      failed: {labels: [ready-for-human]}
+      internal-failure: {labels: [ready-for-human]}
+    start: preflight
+    defaults:
+      max-executions: 1
+      routes:
+        error: hard-handoff
+        limit-exceeded: hard-handoff
+    steps:
+      preflight:
+        operation: check-readiness
+        routes:
+          ready: process
+          not-ready: {end: blocked}
+
+      process:
+        agent:
+          instructions:
+            - skill: implement
+            - prompt: prompts/implement-policy.md
+          tools: [workspace-read, workspace-write, shell, tests, subagents]
+          results:
+            done:
+              summary: document
+            blocked:
+              reason: document
+        max-executions: 3
+        limits: {cost-usd: 12}
+        routes:
+          done: {end: completed}
+          blocked: {end: blocked}
+          limit-exceeded: hard-handoff
+
+      hard-handoff:
+        operation: commit-and-push
+        routes:
+          pushed: {end: unfinished}
+          no-changes: {end: unfinished}
+          error: {end: failed}
+          limit-exceeded: {end: failed}

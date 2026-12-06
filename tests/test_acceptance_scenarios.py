@@ -153,7 +153,7 @@ class ScenarioDir:
 
 
 def rotation(root: Path, *, stop_minute: float = 12) -> ScenarioDir:
-    """A passing rotation: A drained after its last task, B started."""
+    """A passing rotation: idle A drained, B started on its fixture issue."""
     s = ScenarioDir(root, "1-rotation-probe")
     s.entry("p1", WORKER_B, "probe", "counted", 1, count=1)
     s.entry(
@@ -172,13 +172,8 @@ def rotation(root: Path, *, stop_minute: float = 12) -> ScenarioDir:
     s.event(WORKER_A, "die", stop_minute + 0.1)
     s.event(WORKER_A, "stop", stop_minute + 0.2)
     s.event(WORKER_B, "start", 12.8)
-    s.contract(
-        WORKER_A,
-        [("stop", "orch-abc", 2, 11)],
-        [("implement#5/1", 0.5, 11, "delivered")],
-    )
+    s.contract(WORKER_A, [("stop", "orch-abc", 2, 11)], [])
     s.contract(WORKER_B, [], [("implement#2/1", 13.5, None, "")], intake="open")
-    s.issue("lbacik/coding-agent-sandbox", 5, 1)
     s.issue("lbacik/coding-agent-sandbox-b", 2, 1)
     return s
 
@@ -193,6 +188,10 @@ def test_every_release_scenario_of_12_has_a_verdict() -> None:
         "5-second-instance",
         "6-degraded-simple-coding-agent",
     ]
+
+
+def test_rotation_with_probe_leaves_a_idle_with_no_fixture_of_its_own() -> None:
+    assert SCENARIOS["1-rotation-probe"].fixture_workers == (WORKER_B,)
 
 
 def test_rotation_with_probe_passes(tmp_path: Path) -> None:
