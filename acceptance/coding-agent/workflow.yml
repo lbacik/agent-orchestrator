@@ -4,13 +4,13 @@
 # keeping its prompts/ and skill-policy.json.
 #
 # It is the reference `implement` Workflow at the pinned CODING_AGENT_REF
-# with three changes, so the gate's Drain scenarios keep an Attempt in
+# with two changes, so the gate's Drain scenarios keep an Attempt in
 # progress for as long as the operator needs (#78):
 #
 # - `target.profile` supplies ./project-profile.yml, whose `bootstrap`
-#   parks the task (../park/park.sh) before `uv sync --frozen`;
-# - a `preflight` (`check-readiness`) step before `process` runs that
-#   `bootstrap` after the Claim and before any model call;
+#   parks the task (../park/park.sh) before `uv sync --frozen`; the
+#   reference `preflight` (`check-readiness`) step runs that `bootstrap`
+#   after the Claim and before any model call;
 # - `worker.command-timeout-seconds` sits above the park's ceiling.
 #
 # `target.repository` is set per Worker at build time. The `review`
@@ -87,6 +87,8 @@ workflows:
             - skill: implement
             - prompt: prompts/implement-policy.md
           tools: [workspace-read, workspace-write, shell, tests, subagents]
+          inputs:
+            - optional: validate.facts
           results:
             done:
               summary: document
@@ -95,9 +97,38 @@ workflows:
         max-executions: 3
         limits: {cost-usd: 12}
         routes:
-          done: {end: completed}
+          done: validate
           blocked: {end: blocked}
           limit-exceeded: hard-handoff
+
+      validate:
+        operation: run-validation
+        max-executions: 3
+        routes:
+          passed: push
+          failed: process
+
+      push:
+        operation: commit-and-push
+        with:
+          report-inherited-work: true
+        routes:
+          pushed: open-pr
+          no-changes-with-handoff: open-pr
+          no-changes: {end: blocked}
+          unavailable-revision: {end: blocked}
+
+      open-pr:
+        operation: open-pull-request
+        with:
+          body: process.done.summary
+          draft: false
+          requires: [run-validation: passed]
+        routes:
+          opened: {end: completed}
+          already-open: {end: completed}
+          requirement-unmet: hard-handoff
+          unavailable-revision: {end: blocked}
 
       hard-handoff:
         operation: commit-and-push
