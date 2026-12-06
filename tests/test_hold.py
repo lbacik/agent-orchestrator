@@ -265,3 +265,33 @@ def test_new_hold_logged_as_observed() -> None:
     ]
     assert len(observed) == 1
     assert observed[0].worker_name == "alpha"
+
+
+def test_hold_row_shows_closed_intake() -> None:
+    """A held Worker shows the closed Intake the Orchestrator last read."""
+    host = FakeHost([stopped("solo")])
+    host.set_queue_items("solo", [QueueItem("org/repo", 1)])
+    core, current = make_core(host, utc())
+    select_all(core, ["solo"])
+    core.cycle()
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    host.external_stop_command("solo", "ext-1")
+    current[0] = utc() + timedelta(seconds=121)
+    core.cycle()
+    core.cycle()
+    rows = {row.worker_name: row for row in core.worker_rows()}
+    assert rows["solo"].status_headline == "Hold"
+    assert rows["solo"].intake == "closed"
+
+
+def test_unknown_gate_row_shows_unknown_intake() -> None:
+    """A Worker whose gate was never read shows unknown Intake, not open."""
+    host = FakeHost([stopped("solo")])
+    host.set_queue_items("solo", [QueueItem("org/repo", 1)])
+    host.hold_status_reads = True
+    core, _current = make_core(host, utc())
+    select_all(core, ["solo"])
+    core.cycle()
+    rows = {row.worker_name: row for row in core.worker_rows()}
+    assert rows["solo"].intake == "unknown"
