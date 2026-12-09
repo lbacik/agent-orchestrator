@@ -105,6 +105,20 @@ def test_hung_victim_postpones_docker_stop() -> None:
     assert len(core.drains_in_progress) == 0
 
 
+def test_rotation_rechecks_successor_before_docker_stop() -> None:
+    host, core = rotation_pair()
+    host.set_status_hung("high", True)
+    core.cycle()
+
+    assert host.stop_calls == []
+    assert core.drains_in_progress == ("low",)
+
+    host.set_status_hung("high", False)
+    core.cycle()
+    assert host.stop_calls == ["c-low"]
+    assert host.start_calls == ["c-high"]
+
+
 def test_hung_action_does_not_block_other_worker() -> None:
     """A hung action read on one candidate never delays another Worker."""
     host = FakeHost([stopped("slow"), stopped("fast")])

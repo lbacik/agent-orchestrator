@@ -336,6 +336,10 @@ class OrchestratorCore:
         # read). The cycle start, a Docker start or stop (_send_docker) and a
         # contract stop or resume (_send_intake_command) drop them.
         self._cycle_action_statuses: dict[str, tuple[str, WorkerStatus]] = {}
+        # A stopped successor can finish its read while the rotation waits
+        # for the running victim. Only the victim needs a same-cycle read
+        # to verify that RUN can safely stop it.
+        self._rotation_successor_reads: dict[str, tuple[DiscoveredContainer, datetime]] = {}
         # The cause of each Worker's latest fresh action status read that
         # failed, with the container it was read from. A success or a read
         # dropped past its budget forgets it: only a failure is unreadable.
@@ -584,6 +588,8 @@ class OrchestratorCore:
         self._require_writable()
         old = self._store.is_run_enabled()
         self._store.set_run_enabled(enabled)
+        if not enabled:
+            self._rotation_successor_reads.clear()
         self._log_operator(
             worker_name="",
             action="run",
@@ -954,6 +960,7 @@ class OrchestratorCore:
         """Remember that a Worker's fresh action status read failed."""
         cause = self._log_read_failure(worker_name, STATUS_READ, exc)
         self._action_status_failures[worker_name] = (container_id, cause)
+        self._rotation_successor_reads.pop(worker_name, None)
 
     def _action_status_succeeded(self, worker_name: str) -> None:
         """Forget a Worker's failed action status read after a success."""
@@ -1733,6 +1740,7 @@ class OrchestratorCore:
         self._action_status_threads.pop(worker_name, None)
         self._action_status_failures.pop(worker_name, None)
         self._cycle_action_statuses.pop(worker_name, None)
+        self._rotation_successor_reads.pop(worker_name, None)
         for request_id in list(self._action_command_reads_in_flight):
             flight = self._action_command_reads_in_flight[request_id]
             if flight.worker_name == worker_name:
@@ -1844,6 +1852,9 @@ class OrchestratorCore:
             failed_container_id, _ = self._action_status_failures[worker_name]
             if alive.get(worker_name) != failed_container_id:
                 self._action_status_failures.pop(worker_name, None)
+        for worker_name, (container, _) in list(self._rotation_successor_reads.items()):
+            if grouped.get(worker_name) != [container]:
+                self._rotation_successor_reads.pop(worker_name, None)
         for request_id in list(self._action_command_reads_in_flight):
             command_flight = self._action_command_reads_in_flight[request_id]
             if alive.get(command_flight.worker_name) != command_flight.container_id:
@@ -2001,6 +2012,7 @@ class OrchestratorCore:
         call may still have changed the container.
         """
         self._cycle_action_statuses.pop(worker_name, None)
+        self._rotation_successor_reads.pop(worker_name, None)
         # A Docker start/stop may have flipped the container's state, so the
         # throttled background gate must re-read at once instead of waiting
         # out its interval on the old state's gate.
@@ -2028,6 +2040,7 @@ class OrchestratorCore:
         interval on the old Intake.
         """
         self._cycle_action_statuses.pop(worker_name, None)
+        self._rotation_successor_reads.pop(worker_name, None)
         self._gate_last_read.pop((worker_name, "status"), None)
         self._gate_last_read.pop((worker_name, "offline"), None)
         getattr(self._host, command)(container_id, request_id, expect_repo)
@@ -3394,6 +3407,8 @@ class OrchestratorCore:
                 return "superseded"
             if self._attention_reason(drain.successor) is not None:
                 return "superseded"
+            if not self._read_rotation_successor(successor):
+                return "waiting"
         victim_container = self._container_for_id(drain.victim_container_id)
         if victim_container is None:
             return "waiting"
@@ -3403,27 +3418,14 @@ class OrchestratorCore:
         if fresh is None:
             self._log_status_skip(drain.victim)
             return "waiting"
-        if drain.kind != "limit":
-            successor_matches = grouped.get(drain.successor, [])
-            if len(successor_matches) == 1:
-                successor_container = successor_matches[0]
-                fresh_successor = self._fresh_action_status(
-                    successor_container
-                )
-                if fresh_successor is None:
-                    self._log_status_skip(drain.successor)
-                    return "waiting"
-        status = fresh
-        if status is None:
-            return "waiting"
-        newest = self._newest_stop_resume(status)
+        newest = self._newest_stop_resume(fresh)
         if newest is None or newest.request_id != drain.request_id:
             return "superseded"
         if newest.acknowledgement != "completed":
             return "waiting"
-        if status.instance_state != "paused":
+        if fresh.instance_state != "paused":
             return "waiting"
-        if status.has_attempt:
+        if fresh.has_attempt:
             return "waiting"
         return "ready"
 
@@ -3444,6 +3446,23 @@ class OrchestratorCore:
         return self._cached_status_for_worker(
             container.worker_name, container.container_id
         )
+
+    def _read_rotation_successor(self, container: DiscoveredContainer) -> bool:
+        """Keep the stopped successor's successful read while its victim is read."""
+        worker_name = container.worker_name
+        now = self._now()
+        cached = self._rotation_successor_reads.get(worker_name)
+        if cached is not None:
+            recorded_container, read_at = cached
+            elapsed = (now - read_at).total_seconds()
+            if recorded_container == container and 0 <= elapsed < ACTION_BUDGET_SECONDS:
+                return True
+            self._rotation_successor_reads.pop(worker_name, None)
+        if self._fresh_action_status(container) is None:
+            self._log_status_skip(worker_name)
+            return False
+        self._rotation_successor_reads[worker_name] = (container, now)
+        return True
 
     def _expect_repo_for(self, container_id: str) -> str | None:
         """Return the Worker's own repository from its status, if known."""
@@ -4364,11 +4383,8 @@ class OrchestratorCore:
             need = uncovered.get(successor)
             if need is None or len(need) == 0:
                 continue
-            successor_matches = grouped.get(successor, [])
-            if len(successor_matches) == 1:
-                if self._fresh_action_status(successor_matches[0]) is None:
-                    self._log_status_skip(successor)
-                    continue
+            if not self._read_rotation_successor(container):
+                continue
             successor_priority = priorities.get(successor, 50)
             candidates: list[
                 tuple[int, str, DiscoveredContainer, bool]
@@ -4416,6 +4432,8 @@ class OrchestratorCore:
             _, victim_name, victim_container, victim_idle = candidates[0]
             drain_kind = "rotation" if victim_idle else "preemption"
             operation_id = uuid.uuid4().hex
+            # Confirm the successor again before stopping the victim.
+            self._rotation_successor_reads.pop(successor, None)
             request_id = self._persist_and_send_stop(
                 victim_name,
                 victim_container.container_id,

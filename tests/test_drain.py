@@ -1,7 +1,7 @@
 """RUN lazy rotation: Drains, parallel progress, superseded and safety."""
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from agent_orchestrator.core import OrchestratorCore
 from agent_orchestrator.host import DiscoveredContainer, QueueItem
@@ -143,6 +143,32 @@ def test_equal_priority_rotation_drains_idle_victim() -> None:
     core.cycle()
     assert "c-low" in host.stop_calls
     assert "c-high" in host.start_calls
+
+
+def test_rotation_progresses_when_status_reads_finish_in_alternating_cycles() -> None:
+    host = FakeHost([running("a"), stopped("b")])
+    host.status_reads_finish_next_cycle = True
+    host.set_queue_items("a", [])
+    host.set_queue_items("b", [])
+    start = utc()
+    current, clock = make_clock(start)
+    core = OrchestratorCore(host, StateStore(None, clock=clock))
+    core.cycle()
+    select_all(core, ["a", "b"])
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+
+    for second in range(1, 5):
+        current[0] = start + timedelta(seconds=second)
+        core.cycle()
+    # B gains Demand after A's background action reads are already cycling.
+    host.set_queue_items("b", [QueueItem("org/repo-b", 1)])
+    for second in range(130, 145):
+        current[0] = start + timedelta(seconds=second)
+        core.cycle()
+
+    assert host.stop_calls == ["c-a"]
+    assert host.start_calls == ["c-b"]
 
 
 def test_unknown_queue_victim_is_not_drained() -> None:
