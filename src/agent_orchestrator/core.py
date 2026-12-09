@@ -5,7 +5,7 @@ import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from agent_orchestrator.allocation import (
@@ -125,6 +125,7 @@ def _is_retained_entry(entry: Any) -> bool:
 BACKOFF_BASE_MINUTES = 5.0
 BACKOFF_MAX_MINUTES = 60.0
 EARLY_EXIT_SECONDS = 120.0
+STARTUP_WINDOW_SECONDS = 120.0
 
 _REQUEST_ID_RE = re.compile(REQUEST_ID_PATTERN)
 
@@ -141,6 +142,20 @@ class _Drain:
     request_id: str
     started_at: datetime
     kind: str = "rotation"
+
+
+@dataclass
+class _StartupPending:
+    """One Worker RUN started but whose readiness is not yet confirmed."""
+
+    container_id: str
+    deadline: datetime
+    uncovered: int
+    queue: int
+    priority: int
+    started_at: datetime
+    last_error: str = ""
+    last_exit_code: int | None = None
 
 
 @dataclass(frozen=True)
@@ -329,6 +344,7 @@ class OrchestratorCore:
         self._action_command_reads_in_flight: dict[str, _ActionCommandInFlight] = {}
         self._action_command_threads: dict[str, _ActionCommandThreadInFlight] = {}
         self._drains: dict[str, _Drain] = {}
+        self._startup_pending: dict[str, _StartupPending] = {}
         self._run_closed: set[str] = set()
         self._holds: dict[str, bool] = {}
         self._hold_reasons: dict[str, str] = {}
@@ -371,6 +387,7 @@ class OrchestratorCore:
         self._first_cycle_view = bool(is_first and run_on and not read_only)
         self._just_started = set()
         if run_on and not read_only and not is_first:
+            self._progress_startups(now)
             self._run_starts(now)
             self._run_rotations(now)
             self._reclaim_held_slots(now)
@@ -694,6 +711,7 @@ class OrchestratorCore:
                 continue
             if worker_name in self._run_stopped:
                 self._run_stopped.discard(worker_name)
+                self._startup_pending.pop(worker_name, None)
                 self._store.clear_start(worker_name)
                 continue
             # Only judge a fresh exit observed as a running -> stopped
@@ -778,6 +796,7 @@ class OrchestratorCore:
                 },
                 outcome="failed",
             )
+            self._startup_pending.pop(worker_name, None)
             self._store.clear_start(worker_name)
 
     def _clear_long_runs(self, now: datetime) -> None:
@@ -952,6 +971,206 @@ class OrchestratorCore:
         if entry is None or entry.items is None or entry.read_at is None:
             return "queue-unknown"
         return "queue-stale"
+
+    def _check_startup_readiness(
+        self, worker_name: str, container: DiscoveredContainer
+    ) -> tuple[str, str | None, int | None]:
+        """Check whether a just-started Worker is ready.
+
+        Returns ``(decision, message, exit_code)`` where decision is one of
+        ``ready``, ``pending``, ``incompatible`` or ``failed``. A retryable
+        ``agent_unreachable`` (Host outcome ``unavailable``) or a ``status``
+        response with ``instance.state`` ``starting`` (or ``unknown``) keeps
+        startup pending within the window. A confirmed ``contract_mismatch``
+        (Host outcome ``incompatible``) follows the incompatible path
+        immediately; any other failure is an immediate failure.
+        """
+        _ = worker_name
+        negotiate = getattr(self._host, "negotiate", None)
+        if callable(negotiate):
+            try:
+                negotiate(container.container_id)
+            except HostError as exc:
+                message = str(exc) if str(exc) else exc.outcome
+                if exc.outcome == "incompatible":
+                    return ("incompatible", message, exc.exit_code)
+                if exc.outcome == "unavailable":
+                    return ("pending", message, exc.exit_code)
+                return ("failed", message, exc.exit_code)
+            except Exception as exc:
+                return ("failed", str(exc), None)
+        try:
+            status = self._fresh_action_status(container)
+        except Exception as exc:
+            return ("failed", str(exc), None)
+        if status is None:
+            return ("pending", "status read pending", None)
+        if status.instance_state in ("starting", "unknown"):
+            return ("pending", "Worker is starting", None)
+        return ("ready", None, None)
+
+    def _fail_startup(
+        self,
+        worker_name: str,
+        container: DiscoveredContainer,
+        uncovered: int,
+        queue: int,
+        priority: int,
+        message: str,
+        exit_code: int | None,
+        incompatible: bool,
+        now: datetime,
+    ) -> None:
+        """Enter backoff for a startup failure and stop the container."""
+        retry_at = self._enter_backoff(
+            worker_name, message, exit_code, incompatible, now
+        )
+        if incompatible:
+            self._log_run(
+                worker_name=worker_name,
+                action="incompatible",
+                reason={
+                    "uncovered": uncovered,
+                    "queue": queue,
+                    "priority": priority,
+                    "container_id": container.container_id,
+                    "error": message,
+                    "exit_code": exit_code,
+                    "retry_at": retry_at.isoformat(),
+                },
+                outcome="failed",
+            )
+        else:
+            self._log_run(
+                worker_name=worker_name,
+                action="start",
+                reason={
+                    "uncovered": uncovered,
+                    "queue": queue,
+                    "priority": priority,
+                    "container_id": container.container_id,
+                    "error": message,
+                    "exit_code": exit_code,
+                    "retry_at": retry_at.isoformat(),
+                },
+                outcome="failed",
+            )
+        try:
+            self._send_docker("stop", worker_name, container.container_id)
+        except Exception:
+            pass
+        else:
+            self._run_stopped.add(worker_name)
+            self._note_container_state(container.container_id, "stopped")
+            self._invalidate_gate(worker_name)
+            self._sync_gate_for_worker(worker_name, container)
+
+    def _confirm_startup(
+        self,
+        worker_name: str,
+        container: DiscoveredContainer,
+        uncovered: int,
+        queue: int,
+        priority: int,
+    ) -> None:
+        """Record a successful start once the contract confirms readiness."""
+        self._last_skip.pop(worker_name, None)
+        self._just_started.add(worker_name)
+        self._log_run(
+            worker_name=worker_name,
+            action="start",
+            reason={
+                "uncovered": uncovered,
+                "queue": queue,
+                "priority": priority,
+                "container_id": container.container_id,
+            },
+            outcome="started",
+        )
+
+    def _progress_startups(self, now: datetime) -> None:
+        """Confirm, keep pending or fail Workers inside their startup window."""
+        if not self._startup_pending:
+            return
+        grouped: dict[str, list[DiscoveredContainer]] = {}
+        for container in self._containers:
+            grouped.setdefault(container.worker_name, []).append(container)
+        for worker_name in sorted(self._startup_pending):
+            pending = self._startup_pending.get(worker_name)
+            if pending is None:
+                continue
+            matches = grouped.get(worker_name, [])
+            if len(matches) != 1:
+                self._startup_pending.pop(worker_name, None)
+                continue
+            current = matches[0]
+            if (
+                current.container_id != pending.container_id
+                or current.docker_state != "running"
+            ):
+                self._startup_pending.pop(worker_name, None)
+                continue
+            if now >= pending.deadline:
+                timeout_message = pending.last_error or (
+                    f"Worker {worker_name} did not become ready"
+                    f" within {int(STARTUP_WINDOW_SECONDS)} seconds"
+                    f" of start (container {pending.container_id})."
+                )
+                self._fail_startup(
+                    worker_name,
+                    current,
+                    pending.uncovered,
+                    pending.queue,
+                    pending.priority,
+                    timeout_message,
+                    pending.last_exit_code,
+                    False,
+                    now,
+                )
+                self._startup_pending.pop(worker_name, None)
+                continue
+            decision, readiness_message, readiness_code = self._check_startup_readiness(
+                worker_name, current
+            )
+            if decision == "ready":
+                self._confirm_startup(
+                    worker_name,
+                    current,
+                    pending.uncovered,
+                    pending.queue,
+                    pending.priority,
+                )
+                self._startup_pending.pop(worker_name, None)
+            elif decision == "pending":
+                if readiness_message is not None:
+                    pending.last_error = readiness_message
+                pending.last_exit_code = readiness_code
+            elif decision == "incompatible":
+                self._fail_startup(
+                    worker_name,
+                    current,
+                    pending.uncovered,
+                    pending.queue,
+                    pending.priority,
+                    readiness_message or "contract negotiation failed",
+                    readiness_code,
+                    True,
+                    now,
+                )
+                self._startup_pending.pop(worker_name, None)
+            else:
+                self._fail_startup(
+                    worker_name,
+                    current,
+                    pending.uncovered,
+                    pending.queue,
+                    pending.priority,
+                    readiness_message or "startup check failed",
+                    readiness_code,
+                    False,
+                    now,
+                )
+                self._startup_pending.pop(worker_name, None)
 
     def _run_starts(self, now: datetime) -> None:
         """Start stopped selected Workers with Uncovered Demand into free slots.
@@ -1210,86 +1429,47 @@ class OrchestratorCore:
             )
             if confirmed:
                 self._store.record_start(worker_name, now)
-                negotiate = getattr(self._host, "negotiate", None)
-                if callable(negotiate):
-                    try:
-                        negotiate(container.container_id)
-                    except HostError as exc:
-                        message = str(exc) if str(exc) else exc.outcome
-                        negotiate_exit_code: int | None = getattr(
-                            exc, "exit_code", None
-                        )
-                        incompatible = exc.outcome == "incompatible"
-                        retry_at = self._enter_backoff(
-                            worker_name,
-                            message,
-                            negotiate_exit_code,
-                            incompatible,
-                            now,
-                        )
-                        if incompatible:
-                            self._log_run(
-                                worker_name=worker_name,
-                                action="incompatible",
-                                reason={
-                                    "uncovered": uncovered_count,
-                                    "queue": queue_count,
-                                    "priority": _priority,
-                                    "container_id": container.container_id,
-                                    "error": message,
-                                    "exit_code": negotiate_exit_code,
-                                    "retry_at": retry_at.isoformat(),
-                                },
-                                outcome="failed",
-                            )
-                        else:
-                            self._log_run(
-                                worker_name=worker_name,
-                                action="start",
-                                reason={
-                                    "uncovered": uncovered_count,
-                                    "queue": queue_count,
-                                    "priority": _priority,
-                                    "container_id": container.container_id,
-                                    "error": message,
-                                    "exit_code": negotiate_exit_code,
-                                    "retry_at": retry_at.isoformat(),
-                                },
-                                outcome="failed",
-                            )
-                        try:
-                            self._send_docker(
-                                "stop", worker_name, container.container_id
-                            )
-                        except Exception:
-                            pass
-                        else:
-                            self._run_stopped.add(worker_name)
-                            self._note_container_state(
-                                container.container_id, "stopped"
-                            )
-                            self._invalidate_gate(worker_name)
-                            self._sync_gate_for_worker(worker_name, container)
-                        grouped, present = self._regroup_containers()
-                        free = limit - sum(
-                            1
-                            for item in self._containers
-                            if item.docker_state == "running"
-                        )
-                        continue
-                self._last_skip.pop(worker_name, None)
-                self._just_started.add(worker_name)
-                self._log_run(
-                    worker_name=worker_name,
-                    action="start",
-                    reason={
-                        "uncovered": uncovered_count,
-                        "queue": queue_count,
-                        "priority": _priority,
-                        "container_id": container.container_id,
-                    },
-                    outcome="started",
+                decision, readiness_message, readiness_code = self._check_startup_readiness(
+                    worker_name, container
                 )
+                if decision == "ready":
+                    self._confirm_startup(
+                        worker_name,
+                        container,
+                        uncovered_count,
+                        queue_count,
+                        _priority,
+                    )
+                elif decision == "pending":
+                    self._startup_pending[worker_name] = _StartupPending(
+                        container_id=container.container_id,
+                        deadline=now + timedelta(seconds=STARTUP_WINDOW_SECONDS),
+                        uncovered=uncovered_count,
+                        queue=queue_count,
+                        priority=_priority,
+                        started_at=now,
+                        last_error=readiness_message or "",
+                        last_exit_code=readiness_code,
+                    )
+                else:
+                    self._fail_startup(
+                        worker_name,
+                        container,
+                        uncovered_count,
+                        queue_count,
+                        _priority,
+                        readiness_message or "startup check failed",
+                        readiness_code,
+                        decision == "incompatible",
+                        now,
+                    )
+                    grouped, present = self._regroup_containers()
+                    free = limit - sum(
+                        1
+                        for item in self._containers
+                        if item.docker_state == "running"
+                    )
+                    continue
             else:
                 message = (
                     f"Docker start of {worker_name}"
