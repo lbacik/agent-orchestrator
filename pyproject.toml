@@ -1,6 +1,6 @@
 [project]
 name = "agent-orchestrator"
-version = "0.1.0"
+version = "0.1.1"
 description = "Single-host Agent Orchestrator with a web UI"
 authors = [
     { name = "Łukasz Bacik", email = "mail@luka.sh" }
