@@ -104,6 +104,24 @@ def _queue_unavailable_reason(exc: BaseException) -> str:
     if isinstance(raw, str) and raw:
         return raw
     return "unknown"
+
+
+def _is_retained_entry(entry: Any) -> bool:
+    """Return True when an archive entry is an unsealed attention holder.
+
+    A sealed Attempt can still carry `attention_required: true` for human
+    follow-up, but only an unsealed one is a Retained Attempt that blocks
+    RUN (operator contract §7.2).
+    """
+    if isinstance(entry, dict):
+        attention = entry.get("attention_required") is True
+        sealed = entry.get("sealed") is True
+        return attention and not sealed
+    attention_value = bool(getattr(entry, "attention_required", False))
+    sealed_value = bool(getattr(entry, "sealed", False))
+    return attention_value and not sealed_value
+
+
 BACKOFF_BASE_MINUTES = 5.0
 BACKOFF_MAX_MINUTES = 60.0
 EARLY_EXIT_SECONDS = 120.0
@@ -3339,10 +3357,7 @@ class OrchestratorCore:
             offline = self._read_offline_attempts(container)
             if offline is not None:
                 for entry in offline:
-                    attention = bool(
-                        getattr(entry, "attention_required", False)
-                    )
-                    if attention:
+                    if _is_retained_entry(entry):
                         return "retained-attempt"
                 for entry in offline:
                     finished = getattr(entry, "finished", True)
@@ -3359,7 +3374,7 @@ class OrchestratorCore:
             offline_running = self._read_offline_attempts(container)
             if offline_running is not None:
                 for entry in offline_running:
-                    if bool(getattr(entry, "attention_required", False)):
+                    if _is_retained_entry(entry):
                         return "retained-attempt"
         _ = worker_name
         return None
@@ -3680,9 +3695,7 @@ class OrchestratorCore:
                     offline = self._read_offline_attempts(container)
                     if offline is not None:
                         for entry in offline:
-                            if bool(
-                                getattr(entry, "attention_required", False)
-                            ):
+                            if _is_retained_entry(entry):
                                 needs[worker_name] = "retained-attempt"
                                 break
                         else:

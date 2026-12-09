@@ -1259,6 +1259,7 @@ class DockerContractHost:
         if (
             snapshot.last_finished is not None
             and snapshot.last_finished.attention_required
+            and not snapshot.last_finished.sealed
         ):
             has_retained = True
         elif (
@@ -1355,10 +1356,13 @@ class DockerContractHost:
             finished = finished_raw is not None
             attention_raw = entry.get("attention_required", False)
             attention = attention_raw is True
+            sealed_raw = entry.get("sealed", False)
+            sealed = sealed_raw is True
             return AttemptSummary(
                 attempt_id=attempt_id_raw,
                 finished=finished,
                 attention_required=attention,
+                sealed=sealed,
             )
         except Exception as exc:
             raise HostError(

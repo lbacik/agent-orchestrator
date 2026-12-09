@@ -70,6 +70,7 @@ class AttemptSummary:
     attempt_id: str
     finished: bool = True
     attention_required: bool = False
+    sealed: bool = False
 
 
 @dataclass(frozen=True)
