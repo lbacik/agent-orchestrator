@@ -12,7 +12,7 @@ source = { git = "https://github.com/lbacik/agent-operator-contract?rev=v1.4.0#8
 
 [[package]]
 name = "agent-orchestrator"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "agent-operator-contract" },
