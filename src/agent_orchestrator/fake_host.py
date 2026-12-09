@@ -1210,11 +1210,13 @@ class FakeHost:
                 attempt_id_raw = item.get("attempt_id", "att-1")
                 finished_raw = item.get("finished", True)
                 attention_raw = item.get("attention_required", False)
+                sealed_raw = item.get("sealed", False)
                 normalised.append(
                     AttemptSummary(
                         attempt_id=str(attempt_id_raw),
                         finished=bool(finished_raw),
                         attention_required=bool(attention_raw),
+                        sealed=bool(sealed_raw),
                     )
                 )
             else:
@@ -1243,6 +1245,7 @@ class FakeHost:
         attempt_id: str = "att-1",
         finished: bool = False,
         attention_required: bool = False,
+        sealed: bool = False,
     ) -> None:
         """Append one entry to the Offline Read `attempts list`."""
         self._ensure_drain_state(worker_name)
@@ -1253,6 +1256,7 @@ class FakeHost:
                 attempt_id=attempt_id,
                 finished=finished,
                 attention_required=attention_required,
+                sealed=sealed,
             ),
         )
         self._offline_attempts[worker_name] = current
@@ -1283,6 +1287,7 @@ class FakeHost:
                         attempt_id=attempt_id,
                         finished=False,
                         attention_required=True,
+                        sealed=False,
                     ),
                 )
                 self._offline_attempts[worker_name] = current
