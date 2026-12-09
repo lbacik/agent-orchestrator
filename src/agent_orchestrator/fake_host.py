@@ -86,6 +86,7 @@ class FakeHost:
         self.incompatible_workers: set[str] = set()
         self.incompatible_exit_codes: dict[str, int] = {}
         self.incompatible_errors: dict[str, str] = {}
+        self.negotiate_errors: dict[str, Exception] = {}
         self.crash_after_start: set[str] = set()
         self.crash_exit_codes: dict[str, int] = {}
         self.crash_errors: dict[str, str] = {}
@@ -589,6 +590,15 @@ class FakeHost:
             self.incompatible_exit_codes.pop(worker_name, None)
             self.incompatible_errors.pop(worker_name, None)
 
+    def set_negotiate_error(
+        self, worker_name: str, error: Exception | None,
+    ) -> None:
+        """Make `negotiate` of one Worker raise `error`, or succeed again."""
+        if error is None:
+            self.negotiate_errors.pop(worker_name, None)
+        else:
+            self.negotiate_errors[worker_name] = error
+
     def set_crash_after_start(
         self, container_id: str, crash: bool = True,
         exit_code: int = 1, error: str | None = None,
@@ -728,6 +738,9 @@ class FakeHost:
                 ),
                 exit_code=self.incompatible_exit_codes.get(target.worker_name, 3),
             )
+        error = self.negotiate_errors.get(target.worker_name)
+        if error is not None:
+            raise error
 
     def stop(self, container_id: str) -> None:
         """Stop one running container; records the call for safety checks."""
