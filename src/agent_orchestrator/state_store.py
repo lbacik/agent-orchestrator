@@ -670,6 +670,76 @@ class StateStore:
                 rows = self._connection.execute(query + " LIMIT ?", (limit,)).fetchall()
         return [_entry_from_row(row) for row in rows]
 
+    def count_operations(self) -> int:
+        """Return how many Operation log entries are retained."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COUNT(*) FROM operation_log"
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def list_recent_operations(
+        self, limit: int, before_seq: int | None = None
+    ) -> list[OperationEntry]:
+        """Return the newest entries in recorded order, oldest first.
+
+        At most `limit` entries older than `before_seq` (exclusive) are
+        returned; without `before_seq` the newest retained entries are
+        returned. Grouping and retention are unchanged: this is a bounded
+        window over the same retained log.
+        """
+        if limit <= 0:
+            return []
+        base = (
+            "SELECT seq, recorded_at, operation_id, source,"
+            " worker_name, action, reason, outcome"
+            " FROM operation_log"
+        )
+        with self._lock:
+            if before_seq is None:
+                rows = self._connection.execute(
+                    base + " ORDER BY seq DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    base + " WHERE seq < ? ORDER BY seq DESC LIMIT ?",
+                    (before_seq, limit),
+                ).fetchall()
+        return list(reversed([_entry_from_row(row) for row in rows]))
+
+    def count_operations_for_worker(self, worker_name: str) -> int:
+        """Return how many retained entries belong to one Worker."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COUNT(*) FROM operation_log WHERE worker_name = ?",
+                (worker_name,),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def list_recent_operations_for_worker(
+        self, worker_name: str, limit: int, before_seq: int | None = None
+    ) -> list[OperationEntry]:
+        """Return the newest entries for one Worker, oldest first."""
+        if limit <= 0:
+            return []
+        base = (
+            "SELECT seq, recorded_at, operation_id, source,"
+            " worker_name, action, reason, outcome"
+            " FROM operation_log WHERE worker_name = ?"
+        )
+        with self._lock:
+            if before_seq is None:
+                rows = self._connection.execute(
+                    base + " ORDER BY seq DESC LIMIT ?",
+                    (worker_name, limit),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    base + " AND seq < ? ORDER BY seq DESC LIMIT ?",
+                    (worker_name, before_seq, limit),
+                ).fetchall()
+        return list(reversed([_entry_from_row(row) for row in rows]))
+
     def export_operations(
         self, start: datetime | None = None, end: datetime | None = None
     ) -> list[dict[str, Any]]:
@@ -695,8 +765,14 @@ class StateStore:
                 "DELETE FROM operation_log WHERE recorded_at < ?",
                 (cutoff.isoformat(),),
             )
-            self._connection.commit()
-            return int(cursor.rowcount)
+            removed = int(cursor.rowcount)
+            # End the transaction without a write when nothing expired so
+            # an idle cycle does no SQLite write and releases the lock.
+            if removed:
+                self._connection.commit()
+            else:
+                self._connection.rollback()
+            return removed
 
     def save_pending_command(
         self,

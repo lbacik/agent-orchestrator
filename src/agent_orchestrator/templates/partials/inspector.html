@@ -29,6 +29,8 @@
     <button type="button" hx-get="/workers" hx-target="#workers" hx-swap="outerHTML">Close</button>
   </div>
   {% if inspector.operation_groups %}
+  <p class="muted small">Showing newest {{ inspector.operation_shown }} of {{ inspector.operation_count }} entries for this Worker.</p>
+  <div id="inspector-log-list">
   {% for group in inspector.operation_groups %}
   <section class="operation" data-operation-id="{{ group.operation_id }}">
     <h3>Operation {{ group.operation_id }}</h3>
@@ -39,6 +41,10 @@
     </ul>
   </section>
   {% endfor %}
+  </div>
+  {% if inspector.operation_has_more and inspector.operation_oldest_seq %}
+  <button type="button" hx-get="/operations?worker={{ inspector_name }}&before={{ inspector.operation_oldest_seq }}&limit={{ inspector.operation_limit }}" hx-target="this" hx-swap="outerHTML">Show older history for this Worker</button>
+  {% endif %}
   {% else %}
   <p class="muted">No operations logged yet for this Worker.</p>
   {% endif %}

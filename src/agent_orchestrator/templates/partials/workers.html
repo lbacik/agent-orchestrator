@@ -69,6 +69,8 @@
   <details id="operation-log">
     <summary>Operation log</summary>
     {% if operation_groups %}
+    <p class="muted small">Showing newest {{ operation_shown }} of {{ operation_count }} entries. <a href="/operations/export">Full export</a></p>
+    <div id="operation-log-list">
     {% for group in operation_groups %}
     <section class="operation" data-operation-id="{{ group.operation_id }}">
       <h3>Operation {{ group.operation_id }}</h3>
@@ -79,6 +81,10 @@
       </ul>
     </section>
     {% endfor %}
+    </div>
+    {% if operation_has_more and operation_oldest_seq %}
+    <button type="button" hx-get="/operations?before={{ operation_oldest_seq }}&limit={{ operation_limit }}" hx-target="this" hx-swap="outerHTML">Show older history</button>
+    {% endif %}
     {% else %}
     <p class="muted">No operations logged yet.</p>
     {% endif %}

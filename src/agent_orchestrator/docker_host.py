@@ -441,6 +441,18 @@ class DockerContractHost:
         self._offline_reads: dict[str, _RunningOfflineRead] = {}
         self._command_reads: dict[str, _RunningCommandRead] = {}
         self._fleet_by_id: dict[str, contract_client.Instance] = {}
+        # Cache for `docker inspect` exit details. When the Fleet
+        # (container ids and running/stopped states) is unchanged since
+        # the last discovery, the exit details cannot have changed, so
+        # the `docker inspect` round is skipped. Any new, gone or
+        # flipped container re-runs inspect and revalidates the state
+        # required for actions.
+        self._last_inspect_signature: tuple[tuple[str, str], ...] | None = (
+            None
+        )
+        self._last_inspect_details: dict[
+            str, tuple[int | None, datetime | None, datetime | None]
+        ] = {}
 
     @property
     def docker(self) -> str:
@@ -459,9 +471,23 @@ class DockerContractHost:
         pending: list[contract_client.Instance] = [
             instance for instance in fleet.instances if instance.contract == supported
         ]
-        details = self._inspect_exit_details(
-            [instance.container_id for instance in pending]
+        signature = tuple(
+            sorted(
+                (instance.container_id, str(instance.state))
+                for instance in pending
+            )
         )
+        if (
+            self._last_inspect_signature is not None
+            and signature == self._last_inspect_signature
+        ):
+            details = dict(self._last_inspect_details)
+        else:
+            details = self._inspect_exit_details(
+                [instance.container_id for instance in pending]
+            )
+            self._last_inspect_signature = signature
+            self._last_inspect_details = dict(details)
         rows: list[DiscoveredContainer] = []
         for instance in pending:
             docker_state = "running" if instance.state == "running" else "stopped"

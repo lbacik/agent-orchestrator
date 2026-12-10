@@ -15,7 +15,14 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from agent_orchestrator.core import InvalidSettingError, OrchestratorCore
+from agent_orchestrator.core import (
+    INSPECTOR_OPERATION_LIMIT,
+    OPERATION_PAGE_LIMIT,
+    OPERATION_PANEL_LIMIT,
+    OPERATION_PANEL_MAX_LIMIT,
+    InvalidSettingError,
+    OrchestratorCore,
+)
 from agent_orchestrator.operation_log import OperationEntry
 from agent_orchestrator.docker_host import DockerContractHost
 from agent_orchestrator.fake_host import FakeHost
@@ -217,6 +224,7 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
     def _render_entry(entry: OperationEntry) -> dict[str, object]:
         """Return the template view for one Operation log entry."""
         return {
+            "seq": entry.seq,
             "recorded_at": entry.recorded_at.isoformat(),
             "operation_id": entry.operation_id,
             "source": entry.source,
@@ -227,6 +235,61 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             "text": reconciled.operation_text(entry),
         }
 
+    def _parse_history_limit(raw: str | None, default: int) -> int:
+        """Return a bounded history page size from a query param."""
+        if raw is None:
+            return default
+        try:
+            value = int(raw.strip())
+        except (ValueError, AttributeError):
+            return default
+        return max(1, min(value, OPERATION_PANEL_MAX_LIMIT))
+
+    def _parse_before(raw: str | None) -> int | None:
+        """Return an exclusive `seq` cursor, or None when absent."""
+        if raw is None:
+            return None
+        try:
+            value = int(raw.strip())
+        except (ValueError, AttributeError):
+            return None
+        return value if value > 0 else None
+
+    def _render_groups(
+        worker_name: str | None, limit: int, before: int | None
+    ) -> tuple[list[dict[str, object]], int, int | None, bool]:
+        """Render one bounded history window with its paging cursor."""
+        if worker_name is None:
+            raw_groups = reconciled.recent_operation_groups(limit, before)
+        else:
+            raw_groups = reconciled.recent_worker_operation_groups(
+                worker_name, limit, before
+            )
+        groups: list[dict[str, object]] = []
+        seqs: list[int] = []
+        for group in raw_groups:
+            rendered = [_render_entry(entry) for entry in group.entries]
+            for item in rendered:
+                seq_value = item.get("seq")
+                if isinstance(seq_value, int):
+                    seqs.append(seq_value)
+            groups.append(
+                {"operation_id": group.operation_id, "entries": rendered}
+            )
+        shown = len(seqs)
+        oldest = min(seqs) if seqs else None
+        has_more = False
+        if oldest is not None:
+            if worker_name is None:
+                has_more = bool(reconciled.recent_operation_groups(1, oldest))
+            else:
+                has_more = bool(
+                    reconciled.recent_worker_operation_groups(
+                        worker_name, 1, oldest
+                    )
+                )
+        return groups, shown, oldest, has_more
+
     def _preserve_inspector(inspector_name: str | None) -> str | None:
         """Return the inspector to keep open after a POST, if still known."""
         if inspector_name is None:
@@ -235,7 +298,11 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             return inspector_name
         return None
 
-    def _build_inspector(worker_name: str) -> dict[str, object] | None:
+    def _build_inspector(
+        worker_name: str,
+        worker_before: int | None = None,
+        worker_limit: int = INSPECTOR_OPERATION_LIMIT,
+    ) -> dict[str, object] | None:
         """Return the inspector view for one Worker, or None when unknown."""
         rows = {row.worker_name: row for row in reconciled.worker_rows()}
         row = rows.get(worker_name)
@@ -246,30 +313,33 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             if view.victim == worker_name:
                 drain_started_at = view.started_at.isoformat()
                 break
-        worker_groups: list[dict[str, object]] = []
-        for group in reconciled.operation_groups():
-            rendered = [
-                _render_entry(entry)
-                for entry in group.entries
-                if entry.worker_name == worker_name
-            ]
-            if rendered:
-                worker_groups.append(
-                    {"operation_id": group.operation_id, "entries": rendered}
-                )
+        worker_groups, worker_shown, worker_oldest, worker_has_more = (
+            _render_groups(worker_name, worker_limit, worker_before)
+        )
         return {
             "row": row,
             "drain_started_at": drain_started_at,
             "operation_groups": worker_groups,
+            "operation_count": reconciled.operation_count_for_worker(
+                worker_name
+            ),
+            "operation_shown": worker_shown,
+            "operation_oldest_seq": worker_oldest,
+            "operation_has_more": worker_has_more,
+            "operation_limit": worker_limit,
         }
 
     def panel_context(
-        error: str | None = None, inspector_name: str | None = None
+        error: str | None = None,
+        inspector_name: str | None = None,
+        operations_before: int | None = None,
+        operations_limit: int = OPERATION_PANEL_LIMIT,
+        worker_before: int | None = None,
+        worker_limit: int = INSPECTOR_OPERATION_LIMIT,
     ) -> dict[str, object]:
-        groups = []
-        for group in reconciled.operation_groups():
-            rendered = [_render_entry(entry) for entry in group.entries]
-            groups.append({"operation_id": group.operation_id, "entries": rendered})
+        groups, shown, oldest, has_more = _render_groups(
+            None, operations_limit, operations_before
+        )
         return {
             "rows": reconciled.worker_rows(),
             "run_enabled": reconciled.run_enabled,
@@ -291,12 +361,39 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             "read_only": reconciled.read_only,
             "is_volume_mounted": reconciled.is_volume_mounted,
             "operation_groups": groups,
+            "operation_count": reconciled.operation_count(),
+            "operation_shown": shown,
+            "operation_oldest_seq": oldest,
+            "operation_has_more": has_more,
+            "operation_limit": operations_limit,
             "error": error,
-            "inspector": _build_inspector(inspector_name)
+            "inspector": _build_inspector(
+                inspector_name, worker_before, worker_limit
+            )
             if inspector_name is not None
             else None,
             "inspector_name": inspector_name,
         }
+
+    def _history_from_query(request: Request) -> tuple[int | None, int, int | None, int]:
+        """Return bounded history cursors from query params."""
+        operations_before = _parse_before(request.query_params.get("before"))
+        if operations_before is None:
+            operations_before = _parse_before(
+                request.query_params.get("operations_before")
+            )
+        operations_limit = _parse_history_limit(
+            request.query_params.get("limit") or request.query_params.get(
+                "operations_limit"
+            ),
+            OPERATION_PANEL_LIMIT,
+        )
+        worker_before = _parse_before(request.query_params.get("worker_before"))
+        worker_limit = _parse_history_limit(
+            request.query_params.get("worker_limit"),
+            INSPECTOR_OPERATION_LIMIT,
+        )
+        return operations_before, operations_limit, worker_before, worker_limit
 
     def render_panel(
         request: Request,
@@ -304,10 +401,20 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
         status_code: int = 200,
         inspector_name: str | None = None,
     ) -> HTMLResponse:
+        operations_before, operations_limit, worker_before, worker_limit = (
+            _history_from_query(request)
+        )
         return templates.TemplateResponse(
             request,
             "partials/workers.html",
-            panel_context(error, inspector_name),
+            panel_context(
+                error,
+                inspector_name,
+                operations_before,
+                operations_limit,
+                worker_before,
+                worker_limit,
+            ),
             status_code=status_code,
         )
 
@@ -324,14 +431,68 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def inventory_page(request: Request) -> HTMLResponse:
+        operations_before, operations_limit, worker_before, worker_limit = (
+            _history_from_query(request)
+        )
         return templates.TemplateResponse(
-            request, "index.html", panel_context(None, _inspector_from_query(request))
+            request,
+            "index.html",
+            panel_context(
+                None,
+                _inspector_from_query(request),
+                operations_before,
+                operations_limit,
+                worker_before,
+                worker_limit,
+            ),
         )
 
     @app.get("/workers", response_class=HTMLResponse)
     def workers_table(request: Request) -> HTMLResponse:
         """Return the Worker panel as an HTML fragment for an HTMX swap."""
         return render_panel(request, inspector_name=_inspector_from_query(request))
+
+    @app.get("/operations", response_class=HTMLResponse)
+    def operations_page(request: Request) -> HTMLResponse:
+        """Return an older Operation log window as an HTML fragment."""
+        worker_name = request.query_params.get("worker")
+        if worker_name is not None and worker_name not in _known_worker_names():
+            return HTMLResponse(
+                f"Unknown Worker: {worker_name}.", status_code=404
+            )
+        before = _parse_before(
+            request.query_params.get("before")
+            or request.query_params.get("operations_before")
+            or request.query_params.get("worker_before")
+        )
+        limit = _parse_history_limit(
+            request.query_params.get("limit")
+            or request.query_params.get("operations_limit")
+            or request.query_params.get("worker_limit"),
+            OPERATION_PAGE_LIMIT,
+        )
+        groups, shown, oldest, has_more = _render_groups(
+            worker_name, limit, before
+        )
+        total = (
+            reconciled.operation_count_for_worker(worker_name)
+            if worker_name is not None
+            else reconciled.operation_count()
+        )
+        return templates.TemplateResponse(
+            request,
+            "partials/operations.html",
+            {
+                "operation_groups": groups,
+                "operation_count": total,
+                "operation_shown": shown,
+                "operation_oldest_seq": oldest,
+                "operation_has_more": has_more,
+                "operation_limit": limit,
+                "worker_name": worker_name,
+                "inspector_name": _inspector_from_query(request),
+            },
+        )
 
     @app.get("/workers/{worker_name}", response_class=HTMLResponse)
     def worker_inspector(request: Request, worker_name: str) -> HTMLResponse:
