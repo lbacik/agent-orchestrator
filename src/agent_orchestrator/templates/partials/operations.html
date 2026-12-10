@@ -1,0 +1,13 @@
+{% for group in operation_groups %}
+<section class="operation" data-operation-id="{{ group.operation_id }}">
+  <h3>Operation {{ group.operation_id }}</h3>
+  <ul>
+    {% for entry in group.entries %}
+    <li data-source="{{ entry.source }}" data-action="{{ entry.action }}">{{ entry.text }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endfor %}
+{% if operation_has_more and operation_oldest_seq %}
+<button type="button" hx-get="/operations?before={{ operation_oldest_seq }}&limit={{ operation_limit }}{% if worker_name %}&worker={{ worker_name }}{% endif %}" hx-target="this" hx-swap="outerHTML">Show older history</button>
+{% endif %}

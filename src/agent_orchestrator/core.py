@@ -80,6 +80,15 @@ GATE_UNSELECTED_REFRESH_SECONDS = 600.0
 # Budget for one background action-candidate read (status or command); a hung
 # read postpones only that action past its budget and is never guessed.
 ACTION_BUDGET_SECONDS = 60.0
+# Bounded Operation log windows for the panel. The default `/workers`
+# refresh shows only the newest entries so a retained history of
+# thousands of Probe entries does not inflate every 2 s poll; older
+# entries load on demand through `/operations` and the full retained log
+# stays available through `/operations/export`.
+OPERATION_PANEL_LIMIT = 50
+OPERATION_PAGE_LIMIT = 50
+OPERATION_PANEL_MAX_LIMIT = 200
+INSPECTOR_OPERATION_LIMIT = 20
 
 HOST_QUEUE_REASONS: tuple[str, ...] = ("instance_running", "timeout", "docker")
 
@@ -354,6 +363,11 @@ class OrchestratorCore:
         self._hold_reasons: dict[str, str] = {}
         self._needs_attention: dict[str, str] = {}
         self._previous_holds: set[str] | None = None
+        # Throttles for steady-state SQLite writes. Retention pruning runs
+        # hourly and `last_run_at` refreshes at most every minute per
+        # Worker, so an idle cycle with stable Inventory does no writes.
+        self._last_prune_at: datetime | None = None
+        self._last_running_record: dict[str, datetime] = {}
 
     def cycle(self) -> None:
         """Run one discovery round and refresh the Worker-rows view.
@@ -377,10 +391,23 @@ class OrchestratorCore:
         now = self._now()
         self._handle_worker_starts_and_exits(now)
         self._record_observed()
-        self._store.prune_operations()
+        if (
+            self._last_prune_at is None
+            or (now - self._last_prune_at).total_seconds() >= 3600
+        ):
+            self._store.prune_operations(now)
+            self._last_prune_at = now
         for container in self._containers:
             if container.docker_state == "running":
-                self._store.record_running(container.worker_name, now)
+                last_record = self._last_running_record.get(
+                    container.worker_name
+                )
+                if (
+                    last_record is None
+                    or (now - last_record).total_seconds() >= 60
+                ):
+                    self._store.record_running(container.worker_name, now)
+                    self._last_running_record[container.worker_name] = now
         self._clear_long_runs(now)
         self._refresh_queues(now)
         self._pump_probes(now)
@@ -515,6 +542,35 @@ class OrchestratorCore:
     def operation_groups(self) -> list[OperationGroup]:
         """Return the Operation log grouped by operation id."""
         return group_by_operation(self._store.list_operations())
+
+    def operation_count(self) -> int:
+        """Return how many Operation log entries are retained."""
+        return self._store.count_operations()
+
+    def operation_count_for_worker(self, worker_name: str) -> int:
+        """Return how many retained entries belong to one Worker."""
+        return self._store.count_operations_for_worker(worker_name)
+
+    def recent_operation_groups(
+        self, limit: int = OPERATION_PANEL_LIMIT, before_seq: int | None = None
+    ) -> list[OperationGroup]:
+        """Return the newest Operation log window grouped by operation id."""
+        capped = max(1, min(limit, OPERATION_PANEL_MAX_LIMIT))
+        entries = self._store.list_recent_operations(capped, before_seq)
+        return group_by_operation(entries)
+
+    def recent_worker_operation_groups(
+        self,
+        worker_name: str,
+        limit: int = INSPECTOR_OPERATION_LIMIT,
+        before_seq: int | None = None,
+    ) -> list[OperationGroup]:
+        """Return the newest Operation log window for one Worker."""
+        capped = max(1, min(limit, OPERATION_PANEL_MAX_LIMIT))
+        entries = self._store.list_recent_operations_for_worker(
+            worker_name, capped, before_seq
+        )
+        return group_by_operation(entries)
 
     def operation_text(self, entry: OperationEntry) -> str:
         """Render an entry's text from its structured fields."""
@@ -3146,6 +3202,23 @@ class OrchestratorCore:
             if self._is_hold(worker_name):
                 continue
             if self._attention_reason(worker_name) is not None:
+                continue
+            # Steady-state fast path: use the throttled Gate snapshot to
+            # identify candidates. Only a cached paused/closed/RUN-owned
+            # Worker is revalidated with a fresh read before any action,
+            # so healthy running Workers cost zero status reads here.
+            cached = self._cached_status_for_worker(
+                worker_name, container.container_id
+            )
+            if cached is None:
+                continue
+            if cached.instance_state != "paused":
+                continue
+            if cached.has_attempt:
+                continue
+            if cached.intake != "closed":
+                continue
+            if self._orch_drain_command(cached) is None:
                 continue
             # A pending read is not a skip: the sweep only looks for an
             # orphan, so it looks again on a later cycle.
