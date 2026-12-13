@@ -92,8 +92,8 @@ def test_worker_added_and_removed_appears_after_next_cycle_without_restart() -> 
     core.cycle()
 
     # The Worker row is gone; the Operation log keeps the history.
-    assert "<td>beta</td>" not in client.get("/").text
-    assert "<td>beta</td>" not in client.get("/workers").text
+    assert ">beta</a>" not in client.get("/").text
+    assert ">beta</a>" not in client.get("/workers").text
 
 
 def test_containers_sharing_worker_name_appear_as_one_duplicate_row() -> None:
@@ -119,7 +119,7 @@ def test_containers_sharing_worker_name_appear_as_one_duplicate_row() -> None:
         assert "dup" in html
         assert "duplicate" in html
         # One row only: the Worker name appears once in the table body.
-        assert html.count("<td>dup</td>") == 1
+        assert html.count(">dup</a>") == 1
 
 
 def test_worker_table_refreshes_through_htmx_partial_update() -> None:
@@ -144,7 +144,7 @@ def test_worker_table_refreshes_through_htmx_partial_update() -> None:
     html = fragment.text
     assert "<html" not in html
     assert 'id="workers"' in html
-    assert "<td>alpha</td>" in html
+    assert ">alpha</a>" in html
 
 
 def test_fixture_status_field_is_gone() -> None:
@@ -303,7 +303,7 @@ def test_valid_post_changes_running_limit(tmp_path: Path) -> None:
     )
 
     assert response.status_code == 200
-    assert "Running 1 / 3" in client.get("/").text
+    assert "1 / 3" in client.get("/").text
 
 
 def test_invalid_priority_is_rejected_with_message_and_changes_nothing(
@@ -331,7 +331,7 @@ def test_invalid_limit_is_rejected_with_message_and_changes_nothing(
         )
         assert "Running limit must be an integer of 1 or more." in response.text
 
-    assert "Running 1 / 1" in client.get("/").text
+    assert "1 / 1" in client.get("/").text
 
 
 def test_panel_shows_settings_after_core_restart_on_same_state_dir(
@@ -350,7 +350,7 @@ def test_panel_shows_settings_after_core_restart_on_same_state_dir(
 
     assert "Selected, running" in restarted_html
     assert 'value="80"' in restarted_html
-    assert "Running 1 / 3" in restarted_html
+    assert "1 / 3" in restarted_html
     assert core.running_limit == restarted.running_limit == 3
 
 
@@ -376,7 +376,7 @@ def test_missing_worker_shows_forget_which_removes_its_settings(
     )
     assert response.status_code == 200
     # The Worker row is gone; the Operation log keeps the history.
-    assert "<td>alpha</td>" not in TestClient(create_app(core)).get("/workers").text
+    assert ">alpha</a>" not in TestClient(create_app(core)).get("/workers").text
 
 
 def test_control_strip_shows_running_and_unselected_running_counts(
@@ -387,7 +387,7 @@ def test_control_strip_shows_running_and_unselected_running_counts(
 
     html = client.get("/").text
 
-    assert "Running 1 / 2" in html
+    assert "1 / 2" in html
     assert "(1 not selected)" in html
 
 

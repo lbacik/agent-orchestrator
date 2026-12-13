@@ -175,7 +175,8 @@ def test_log_is_rendered_folded_grouped_with_text_from_structured_fields() -> No
 
     html = client.get("/").text
     assert "<details" in html
-    assert "<summary>Operation log</summary>" in html
+    assert "<summary>" in html
+    assert "Operation log" in html
     assert "data-operation-id" in html
 
     entries = core.operation_entries()

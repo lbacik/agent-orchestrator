@@ -308,7 +308,7 @@ def test_table_and_strip_show_drains_in_progress() -> None:
     assert rows["high"].status_headline == "Waiting for Drain"
     app = create_app(core)
     html = TestClient(app).get("/").text
-    assert "Drains in progress" in html
+    assert "Draining" in html
     assert "since" in html
     assert "low" in html
     assert "high" in html
