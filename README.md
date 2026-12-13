@@ -39,6 +39,66 @@ the engine. One Probe runs at a time and needs Docker Engine 25 or later.
 A Worker whose `identity` does not advertise the `queue` capability (such as
 a contract 1.2 producer) shows `unknown` (`unsupported`, never zero).
 
+## Polling intervals
+
+On resource-constrained hosts (for example a Raspberry Pi 5) trade slower
+refreshes for less background CPU and Docker activity through deployment
+configuration. The reconcile loop polls Docker about once a second even with
+RUN off, and every open panel tab requests `/workers` every two seconds.
+
+| Environment variable | Default (seconds) | Controls |
+| --- | ---: | --- |
+| `AGENT_ORCHESTRATOR_RECONCILE_INTERVAL_SECONDS` | 1 | Wait between background reconcile cycles, including Docker discovery |
+| `AGENT_ORCHESTRATOR_PANEL_REFRESH_SECONDS` | 2 | Automatic `/workers` refresh, including when a Worker inspector is open |
+| `AGENT_ORCHESTRATOR_QUEUE_REFRESH_SECONDS` | 60 | Queue refresh for selected running Workers |
+| `AGENT_ORCHESTRATOR_PROBE_REFRESH_SECONDS` | 120 | Queue Probe for selected stopped Workers |
+| `AGENT_ORCHESTRATOR_GATE_REFRESH_SECONDS` | 60 | Background Gate refresh for selected running Workers |
+| `AGENT_ORCHESTRATOR_GATE_STOPPED_REFRESH_SECONDS` | 120 | Background Gate refresh for selected stopped Workers |
+| `AGENT_ORCHESTRATOR_GATE_UNSELECTED_REFRESH_SECONDS` | 600 | Background Gate refresh for unselected Workers |
+
+Load location and precedence: at startup the Orchestrator reads these
+settings from the process environment, with fallback to a local `.env` file
+in the working directory where the process starts. Process environment wins
+over `.env`; `.env` wins over the built-in defaults. See `.env.example` for
+a copyable file. Intervals must be finite positive numbers of seconds;
+an invalid value stops startup with a message naming the setting.
+
+Local usage:
+
+```sh
+cp .env.example .env   # edit the copy in the repo root
+uv run agent-orchestrator --state-dir ./state
+```
+
+Restart the local process to apply changes (the same holds for
+`uv run uvicorn agent_orchestrator.app:create_app --factory --reload`,
+which reads the same environment).
+
+Docker usage (the existing image is reused; no rebuild is needed):
+
+```sh
+docker run --rm \
+  --env-file .env \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v orchestrator-data:/data \
+  -p 127.0.0.1:8000:8000 \
+  agent-orchestrator
+```
+
+or with Compose:
+
+```yaml
+services:
+  orchestrator:
+    image: agent-orchestrator
+    env_file:
+      - .env
+```
+
+Recreate the container with the new environment to apply changes.
+Worker actions still read fresh Gate and Queue state before they act;
+the intervals above only throttle background refreshes.
+
 For auto-reload while editing:
 
 ```sh

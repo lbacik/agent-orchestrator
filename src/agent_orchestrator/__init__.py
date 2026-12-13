@@ -28,7 +28,15 @@ def main() -> None:
 
     # Import here so --help stays fast and unit imports stay light.
     from agent_orchestrator.app import create_app, create_real_core
+    from agent_orchestrator.settings import InvalidIntervalError, load_polling_intervals
 
-    core = create_real_core(state_dir=Path(args.state_dir), docker=args.docker)
-    app = create_app(core)
+    try:
+        intervals = load_polling_intervals()
+    except InvalidIntervalError as exc:
+        parser.error(str(exc))
+
+    core = create_real_core(
+        state_dir=Path(args.state_dir), docker=args.docker, intervals=intervals
+    )
+    app = create_app(core, intervals=intervals)
     uvicorn.run(app, host=args.host, port=args.port)
