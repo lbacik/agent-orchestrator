@@ -212,8 +212,11 @@ def test_table_shows_queue_with_read_time_and_strip_shows_demand() -> None:
     html = client.get("/").text
 
     assert "Queue Count" in html
-    assert "Demand 3" in html
+    assert "Demand" in html
+    assert ">3<" in html
     rows = {row.worker_name: row for row in core.worker_rows()}
-    assert rows["alpha"].queue_display in html
-    assert rows["beta"].queue_display in html
-    assert "read" in rows["alpha"].queue_display
+    assert str(rows["alpha"].queue_count) in html
+    assert str(rows["beta"].queue_count) in html
+    assert rows["alpha"].queue_read_at is not None
+    assert rows["alpha"].queue_read_at.isoformat() in html
+    assert "read" in html

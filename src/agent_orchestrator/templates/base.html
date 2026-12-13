@@ -11,5 +11,28 @@
   <main>
     {% block content %}{% endblock %}
   </main>
+  <script>
+    // Variant D row activation: clicking a Worker row opens its inspector.
+    // Inline edits and Worker actions never open the inspector.
+    document.addEventListener("click", function (e) {
+      var target = e.target;
+      if (target instanceof Element && target.closest("input, button, label, a, select, textarea")) {
+        return;
+      }
+      var row = target instanceof Element ? target.closest("tr[data-inspector-url]") : null;
+      if (!row) {
+        return;
+      }
+      var url = row.getAttribute("data-inspector-url");
+      if (!url) {
+        return;
+      }
+      if (window.htmx) {
+        window.htmx.ajax("GET", url, {target: "#workers", swap: "outerHTML"});
+      } else {
+        window.location.href = url;
+      }
+    });
+  </script>
 </body>
 </html>
