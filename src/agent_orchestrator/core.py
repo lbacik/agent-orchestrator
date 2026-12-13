@@ -46,6 +46,14 @@ from agent_orchestrator.read_failures import (
     describe_cause,
 )
 from agent_orchestrator.state_store import READ_ONLY_MESSAGE, StateStore
+from agent_orchestrator.settings import (
+    DEFAULT_GATE_SECONDS,
+    DEFAULT_GATE_STOPPED_SECONDS,
+    DEFAULT_GATE_UNSELECTED_SECONDS,
+    DEFAULT_PROBE_SECONDS,
+    DEFAULT_QUEUE_SECONDS,
+    PollingIntervals,
+)
 
 WorkerDockerState = Literal["running", "stopped", "duplicate", "missing"]
 
@@ -58,12 +66,12 @@ class InvalidSettingError(ValueError):
     """An operator setting was invalid, unknown, or not allowed right now."""
 
 
-QUEUE_REFRESH_SECONDS = 60.0
+QUEUE_REFRESH_SECONDS = DEFAULT_QUEUE_SECONDS
 QUEUE_STALE_SECONDS = 600.0
 # Budget for one background online read (identity plus `queue list`),
 # aligned with the refresh throttle so a hung read times out by next due.
 ONLINE_QUEUE_BUDGET_SECONDS = 60.0
-PROBE_REFRESH_SECONDS = 120.0
+PROBE_REFRESH_SECONDS = DEFAULT_PROBE_SECONDS
 # Budget for one background gate read (status or Offline Read); a hung
 # read stays unknown past its budget and is never read as healthy.
 GATE_BUDGET_SECONDS = 60.0
@@ -74,9 +82,9 @@ GATE_BUDGET_SECONDS = 60.0
 # short-lived container. Unselected Workers are re-read every 10 min
 # since RUN never acts on them and the panel tolerates a staler gate.
 # A failed read backs off by the same interval instead of retrying at once.
-GATE_REFRESH_SECONDS = 60.0
-GATE_STOPPED_REFRESH_SECONDS = 120.0
-GATE_UNSELECTED_REFRESH_SECONDS = 600.0
+GATE_REFRESH_SECONDS = DEFAULT_GATE_SECONDS
+GATE_STOPPED_REFRESH_SECONDS = DEFAULT_GATE_STOPPED_SECONDS
+GATE_UNSELECTED_REFRESH_SECONDS = DEFAULT_GATE_UNSELECTED_SECONDS
 # Budget for one background action-candidate read (status or command); a hung
 # read postpones only that action past its budget and is never guessed.
 ACTION_BUDGET_SECONDS = 60.0
@@ -294,11 +302,13 @@ class OrchestratorCore:
         host: Host,
         state_store: StateStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        intervals: PollingIntervals | None = None,
     ) -> None:
         self._host = host
         self._store = state_store if state_store is not None else StateStore(None)
         if clock is not None:
             self._store.set_clock(clock)
+        self._intervals = intervals if intervals is not None else PollingIntervals()
         self._containers: list[DiscoveredContainer] = []
         self._rows: tuple[WorkerRow, ...] = ()
         self._discovery_error: str | None = None
@@ -441,6 +451,11 @@ class OrchestratorCore:
     def discovery_error(self) -> str | None:
         """Return the last discovery outcome, if Docker state was unreadable."""
         return self._discovery_error
+
+    @property
+    def intervals(self) -> PollingIntervals:
+        """Return the polling intervals this core was built with."""
+        return self._intervals
 
     def worker_rows(self) -> tuple[WorkerRow, ...]:
         """Return the current Worker-rows view from the last cycle.
@@ -1740,9 +1755,9 @@ class OrchestratorCore:
         settings = self._store.get_worker(worker_name)
         if settings is not None and settings.selected:
             if docker_state == "stopped":
-                return GATE_STOPPED_REFRESH_SECONDS
-            return GATE_REFRESH_SECONDS
-        return GATE_UNSELECTED_REFRESH_SECONDS
+                return self._intervals.gate_stopped_seconds
+            return self._intervals.gate_seconds
+        return self._intervals.gate_unselected_seconds
 
     def _gate_read_due(
         self,
@@ -4843,7 +4858,7 @@ class OrchestratorCore:
             entry = self._queue_cache.get(worker_name)
             if entry is not None and entry.checked_at is not None:
                 elapsed = (now - entry.checked_at).total_seconds()
-                if elapsed < QUEUE_REFRESH_SECONDS:
+                if elapsed < self._intervals.queue_seconds:
                     continue
             try:
                 read_id = self._host.start_queue_read(container.container_id)
@@ -5074,7 +5089,7 @@ class OrchestratorCore:
             last = self._probe_last_start.get(worker_name)
             if last is not None:
                 elapsed = (now - last).total_seconds()
-                if elapsed < PROBE_REFRESH_SECONDS:
+                if elapsed < self._intervals.probe_seconds:
                     continue
             container = containers_by_worker[worker_name]
             try:

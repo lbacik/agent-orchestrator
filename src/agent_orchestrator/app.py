@@ -28,10 +28,16 @@ from agent_orchestrator.docker_host import DockerContractHost
 from agent_orchestrator.fake_host import FakeHost
 from agent_orchestrator.host import DiscoveredContainer
 from agent_orchestrator.state_store import READ_ONLY_MESSAGE, StateStore
+from agent_orchestrator.settings import (
+    DEFAULT_RECONCILE_SECONDS,
+    PollingIntervals,
+    format_interval_seconds,
+    load_polling_intervals,
+)
 
 PACKAGE_DIR = Path(__file__).parent
 
-RECONCILE_INTERVAL_SECONDS: float = 1.0
+RECONCILE_INTERVAL_SECONDS: float = DEFAULT_RECONCILE_SECONDS
 STATE_DIR_ENV_VAR = "AGENT_ORCHESTRATOR_STATE_DIR"
 DEFAULT_REAL_STATE_DIR = Path("/data")
 
@@ -54,8 +60,11 @@ def resolve_state_dir(state_dir: Path | None = None) -> Path:
     return Path("state")
 
 
-def create_demo_core(state_dir: Path | None = None) -> OrchestratorCore:
+def create_demo_core(
+    state_dir: Path | None = None, intervals: PollingIntervals | None = None
+) -> OrchestratorCore:
     """Build a core on a Fake Host seeded with demo Workers."""
+    resolved = intervals if intervals is not None else load_polling_intervals()
     store = StateStore(resolve_state_dir(state_dir) / "state.db")
     host = FakeHost(
         [
@@ -73,7 +82,7 @@ def create_demo_core(state_dir: Path | None = None) -> OrchestratorCore:
             ),
         ]
     )
-    core = OrchestratorCore(host, store)
+    core = OrchestratorCore(host, store, intervals=resolved)
     core.cycle()
     return core
 
@@ -89,7 +98,9 @@ def resolve_real_state_dir(state_dir: Path | None = None) -> Path:
 
 
 def create_real_core(
-    state_dir: Path | None = None, docker: str | None = None
+    state_dir: Path | None = None,
+    docker: str | None = None,
+    intervals: PollingIntervals | None = None,
 ) -> OrchestratorCore:
     """Build a core on the real Docker contract Host.
 
@@ -98,9 +109,10 @@ def create_real_core(
     `AGENTFLEET_DOCKER`, then `docker`). Discovery failures leave an empty
     Inventory with `discovery_error` set instead of raising.
     """
+    resolved = intervals if intervals is not None else load_polling_intervals()
     store = StateStore(resolve_real_state_dir(state_dir) / "state.db")
     host = DockerContractHost(docker=docker)
-    core = OrchestratorCore(host, store)
+    core = OrchestratorCore(host, store, intervals=resolved)
     core.cycle()
     return core
 
@@ -180,9 +192,23 @@ def _parse_moment(raw: str) -> datetime | None:
     return moment
 
 
-def create_app(core: OrchestratorCore | None = None) -> FastAPI:
-    """Build the web app around the given core, defaulting to demo data."""
-    reconciled = create_demo_core() if core is None else core
+def create_app(
+    core: OrchestratorCore | None = None, intervals: PollingIntervals | None = None
+) -> FastAPI:
+    """Build the web app around the given core, defaulting to demo data.
+
+    Polling intervals default to the core's intervals when a core is given,
+    otherwise they are loaded from the process environment and ``.env``.
+    An explicit ``intervals`` always wins, keeping the reconcile loop and
+    the panel on one configured cadence.
+    """
+    if intervals is None:
+        if core is not None:
+            intervals = core.intervals
+        else:
+            intervals = load_polling_intervals()
+    polling = intervals
+    reconciled = create_demo_core(intervals=polling) if core is None else core
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -192,7 +218,9 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             while not stop.is_set():
                 reconciled.cycle()
                 try:
-                    await asyncio.wait_for(stop.wait(), timeout=RECONCILE_INTERVAL_SECONDS)
+                    await asyncio.wait_for(
+                        stop.wait(), timeout=polling.reconcile_seconds
+                    )
                 except TimeoutError:
                     continue
 
@@ -205,6 +233,7 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
 
     app = FastAPI(title="Agent Orchestrator", lifespan=lifespan)
     app.state.core = reconciled
+    app.state.polling_intervals = polling
     templates = Jinja2Templates(directory=PACKAGE_DIR / "templates")
     app.mount("/static", StaticFiles(directory=PACKAGE_DIR / "static"), name="static")
 
@@ -348,6 +377,7 @@ def create_app(core: OrchestratorCore | None = None) -> FastAPI:
             "running_count": reconciled.running_count,
             "running_unselected_count": reconciled.running_unselected_count,
             "demand_display": reconciled.demand_display,
+            "panel_refresh": format_interval_seconds(polling.panel_seconds),
             "drains": [
                 {
                     "victim": view.victim,
