@@ -66,7 +66,7 @@ an invalid value stops startup with a message naming the setting.
 Local usage:
 
 ```sh
-cp .env.example .env   # edit the copy in the repo root
+cp -n .env.example .env   # create the file without replacing an existing one
 uv run agent-orchestrator --state-dir ./state
 ```
 
@@ -85,17 +85,16 @@ docker run --rm \
   agent-orchestrator
 ```
 
-or with Compose:
+or with the project Compose file. Create `.env` from `.env.example` if it does
+not already exist, then set `DOCKER_GID` to the host's Docker group id and
+adjust the listen address and port if needed:
 
-```yaml
-services:
-  orchestrator:
-    image: agent-orchestrator
-    env_file:
-      - .env
+```sh
+docker --context rpi5 compose up -d --build
 ```
 
-Recreate the container with the new environment to apply changes.
+Compose reads `.env` both for its deployment settings and as the container's
+environment. Recreate the container with the new environment to apply changes.
 Worker actions still read fresh Gate and Queue state before they act;
 the intervals above only throttle background refreshes.
 
@@ -170,6 +169,15 @@ docker run --rm \
   -p 127.0.0.1:8000:8000 \
   agent-orchestrator
 ```
+
+The root `compose.yaml` uses the same group id through `DOCKER_GID`, mounts the
+Docker socket and state volume, and uses host networking. With host networking
+there is no port mapping: the Orchestrator listens directly on the host address
+and port set by `AGENT_ORCHESTRATOR_HOST` and `AGENT_ORCHESTRATOR_PORT`. The
+address must exist on the host. Binding to `10.0.1.11` makes the panel
+reachable on that network interface; the panel has no authentication, so use
+`127.0.0.1` with an SSH tunnel or an authenticated reverse proxy unless network
+access is otherwise protected.
 
 Remote access: never expose the panel unauthenticated. Reach a loopback-only
 publish through an SSH tunnel:
