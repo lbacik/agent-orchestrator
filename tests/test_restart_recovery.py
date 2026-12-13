@@ -524,3 +524,58 @@ def test_orphaned_paused_victim_waits_for_successor_probe(
     assert host.contract_resume_calls == []
     assert core.drains_in_progress == ()
     store.close()
+
+
+def test_recovered_rotation_with_closed_intake_and_overlapping_queues(
+    tmp_path: FsPath,
+) -> None:
+    """A recovered rotation with closed Intake and overlapping queues completes.
+
+    The victim is paused with closed Intake and no Attempt after RUN's own
+    `stop`; both Workers are eligible for the same items. A closed Intake
+    cannot claim work, so it must not cover the successor's Demand: the
+    recovered rotation completes instead of leaving work queued behind it.
+    """
+    state_file = tmp_path / "state.db"
+    host = FakeHost([running("low"), running("high")])
+    host.set_queue_items("low", [])
+    host.set_queue_items(
+        "high", [QueueItem("org/repo", 1), QueueItem("org/repo", 2)]
+    )
+    _, clock = make_clock(utc())
+    store = StateStore(state_file, clock=clock)
+    core = OrchestratorCore(host, store)
+    core.cycle()
+    for name in ("low", "high"):
+        core.set_selected(name, True)
+        core.set_priority(name, 50)
+    core.cycle()
+    core.set_running_limit(1)
+    core.set_run_enabled(True)
+    stop_external(host, "high")
+    core.cycle()
+    assert core.drains_in_progress == ("low",)
+    status = host.read_status("c-low")
+    assert status.instance_state == "paused"
+    assert status.intake == "closed"
+    assert status.has_attempt is False
+    # Both Workers become eligible for the same items while the victim
+    # holds RUN-owned closed Intake with no Attempt. A free slot makes the
+    # queued work claimable: the closed Intake must not cover the waiting
+    # Worker's Demand.
+    host.set_queue_items(
+        "low", [QueueItem("org/repo", 1), QueueItem("org/repo", 2)]
+    )
+    core.set_running_limit(2)
+    store.close()
+
+    restarted, store2, _ = restart(host, state_file, utc(13))
+    restarted.cycle()
+    restarted.cycle()
+    restarted.cycle()
+    by_container = {c.worker_name: c.docker_state for c in host.discover()}
+    assert by_container["high"] == "running"
+    assert host.get_intake("low") == "open"
+    assert len(restarted.drains_in_progress) == 0
+    assert_limit_safety(restarted, host)
+    store2.close()
