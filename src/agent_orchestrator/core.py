@@ -12,7 +12,7 @@ from agent_orchestrator.allocation import (
     AllocatableWorker,
     demand_union,
     rank_workers,
-    uncovered_by_rank,
+    uncovered_by_rank_excluding_closed,
 )
 from agent_operator_contract import documents as contract_documents
 
@@ -1306,7 +1306,15 @@ class OrchestratorCore:
             queues[worker_name] = None
         ranked = rank_workers(allocatable)
         ranked_names = [worker.worker_name for worker in ranked]
-        uncovered = uncovered_by_rank(ranked_names, queues)
+        excluded = {
+            worker_name
+            for worker_name, matches in grouped.items()
+            if len(matches) == 1
+            and self._running_with_closed_intake(worker_name, matches[0])
+        }
+        uncovered = uncovered_by_rank_excluding_closed(
+            ranked_names, queues, excluded
+        )
         # A Worker that starts or stops drops its last skip code, so its
         # start skips are logged again once it is stopped. While it keeps
         # running, a skip logged for it is not written again every cycle.
@@ -1672,7 +1680,15 @@ class OrchestratorCore:
             queues[worker_name] = None
         ranked = rank_workers(allocatable)
         ranked_names = [worker.worker_name for worker in ranked]
-        uncovered = uncovered_by_rank(ranked_names, queues)
+        excluded = {
+            worker_name
+            for worker_name, matches in grouped.items()
+            if len(matches) == 1
+            and self._running_with_closed_intake(worker_name, matches[0])
+        }
+        uncovered = uncovered_by_rank_excluding_closed(
+            ranked_names, queues, excluded
+        )
         return grouped, ranked_names, uncovered
 
     def _container_for_id(self, container_id: str) -> DiscoveredContainer | None:
@@ -2268,6 +2284,30 @@ class OrchestratorCore:
                 return True
         return False
 
+    def _running_with_closed_intake(
+        self, worker_name: str, container: DiscoveredContainer
+    ) -> bool:
+        """Return True when a running Worker holds closed Intake.
+
+        A running Worker with closed Intake (RUN-owned Drain or external
+        Hold) cannot open a Claim, so its eligible items must not cover
+        another Worker's Uncovered Demand. RUN tracks its own closed
+        Intake even when the gate has not been read yet.
+        """
+        if container.docker_state != "running":
+            return False
+        if worker_name in self._run_closed:
+            return True
+        try:
+            status = self._cached_status_for_worker(
+                worker_name, container.container_id
+            )
+        except Exception:
+            return False
+        if status is None:
+            return False
+        return getattr(status, "intake", None) == "closed"
+
     def _read_intake(self, container_id: str) -> str:
         """Return the last known Intake state, or unknown when unread."""
         container = self._container_for_id(container_id)
@@ -2745,13 +2785,37 @@ class OrchestratorCore:
                     candidate = reason.get("successor")
                     if not isinstance(candidate, str):
                         continue
-                    candidate_matches = grouped.get(candidate, [])
-                    if len(candidate_matches) != 1:
+                    if candidate == victim_name:
                         continue
                     if candidate in used_successors:
                         continue
+                    if candidate in used_victims:
+                        continue
+                    candidate_matches = grouped.get(candidate, [])
+                    if len(candidate_matches) != 1:
+                        continue
                     if candidate_matches[0].docker_state != "stopped":
                         continue
+                    candidate_settings = self._store.get_worker(candidate)
+                    if (
+                        candidate_settings is None
+                        or not candidate_settings.selected
+                    ):
+                        continue
+                    if self._is_hold(candidate):
+                        continue
+                    if self._attention_reason(candidate) is not None:
+                        continue
+                    need = uncovered.get(candidate)
+                    if need is not None and len(need) == 0:
+                        continue
+                    if need is not None and len(need) > 0:
+                        successor_priority = priorities.get(candidate, 50)
+                        if (
+                            not victim_idle
+                            and victim_priority >= successor_priority
+                        ):
+                            continue
                     best = candidate
                     break
             if best is None:
@@ -5219,7 +5283,15 @@ class OrchestratorCore:
         ranked = rank_workers(allocatable)
         ranked_names = [worker.worker_name for worker in ranked]
         self._ranked_names = tuple(ranked_names)
-        uncovered = uncovered_by_rank(ranked_names, queues)
+        excluded = {
+            worker_name
+            for worker_name, matches in grouped.items()
+            if len(matches) == 1
+            and self._running_with_closed_intake(worker_name, matches[0])
+        }
+        uncovered = uncovered_by_rank_excluding_closed(
+            ranked_names, queues, excluded
+        )
         demand = demand_union(queues)
         known_names = [name for name, items in queues.items() if items is not None]
         if known_names:

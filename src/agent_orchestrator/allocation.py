@@ -100,3 +100,31 @@ def uncovered_by_rank(
         }
         covered |= own.keys()
     return result
+
+
+def uncovered_by_rank_excluding_closed(
+    ranked_names: Sequence[str],
+    queues: Mapping[str, set[tuple[str, int]] | None],
+    excluded: set[str],
+) -> dict[str, set[tuple[str, int]] | None]:
+    """Walk the ranking, ignoring excluded Workers for coverage below.
+
+    Excluded Workers (running with closed Intake, which cannot open a
+    Claim) keep their own Uncovered Demand from items covered above, but
+    never contribute to the covered set for Workers below. Unknown Queue
+    Counts stay unknown and cover nothing.
+    """
+    covered: set[tuple[str, int]] = set()
+    result: dict[str, set[tuple[str, int]] | None] = {}
+    for name in ranked_names:
+        items = queues.get(name)
+        if items is None:
+            result[name] = None
+            continue
+        own = _spelling_by_key(items)
+        result[name] = {
+            item for key, item in own.items() if key not in covered
+        }
+        if name not in excluded:
+            covered |= own.keys()
+    return result
