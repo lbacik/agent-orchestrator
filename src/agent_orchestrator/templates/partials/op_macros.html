@@ -1,0 +1,23 @@
+{% macro ops_list(groups, show_worker) %}
+<ul class="c-ops">
+  {% for group in groups %}
+  <li class="operation" data-operation-id="{{ group.operation_id }}">
+    {% for entry in group.entries %}
+    {% if loop.first %}
+    <div class="op-entry" data-source="{{ entry.source }}" data-action="{{ entry.action }}">
+      <span class="muted small"><span title="{{ entry.recorded_at }}">{{ entry.time_short }}</span> · <span class="mono">{{ group.operation_id }}</span></span>
+      <span class="src src-{{ entry.source }}">{{ entry.source }}</span>
+      <strong>{{ entry.action }}</strong>{% if show_worker and entry.worker_name %} <span>{{ entry.worker_name }}</span>{% endif %}
+      <span class="badge tone-{{ entry.tone }}">{{ entry.outcome }}</span>
+      <div class="small">{{ entry.text }}</div>
+    </div>
+    {% else %}
+    <div class="op-entry small muted" data-source="{{ entry.source }}" data-action="{{ entry.action }}">
+      <span class="mono" title="{{ entry.recorded_at }}">{{ entry.time_short }}</span> {{ entry.action }}: {{ entry.text }}
+    </div>
+    {% endif %}
+    {% endfor %}
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}

@@ -1,49 +1,45 @@
 {% if inspector %}
+{% from "partials/row_macros.html" import container_badges %}
+{% from "partials/op_macros.html" import ops_list %}
 <section id="inspector" class="panel c-inspector d-inspector" data-worker-name="{{ inspector_name }}" aria-label="Worker inspector">
   <header class="c-ins-head">
-    <h2>{{ inspector_name }} <span class="muted small">{{ inspector.row.engine }}</span></h2>
-    {% if inspector.row.docker_state == "running" %}<span class="badge tone-ok">running</span>{% elif inspector.row.docker_state == "stopped" %}<span class="badge tone-muted">stopped</span>{% elif inspector.row.docker_state == "missing" %}<span class="badge tone-muted">missing</span>{% else %}<span class="badge tone-error">duplicate</span>{% endif %}
+    <h2>{{ inspector_name }}</h2> <span class="muted small">{{ inspector.row.engine }}</span>
+    {{ container_badges(inspector.row) }}
     {% if inspector.row.is_new %} <span class="badge tone-info">new</span>{% endif %}
-    <button type="button" class="d-close" hx-get="/workers" hx-target="#workers" hx-swap="outerHTML" aria-label="Close inspector">Close ✕</button>
+    <button type="button" class="d-close" hx-get="/workers" hx-target="#workers" hx-swap="outerHTML" aria-label="Close inspector">✕</button>
   </header>
-  <p class="c-big">{{ inspector.row.status_headline }}</p>
+  <p class="c-big tone-{{ inspector.row.status_tone }}-text">{{ inspector.row.status_headline }}</p>
   <dl class="c-facts">
     <dt>Why</dt>
     <dd>{{ inspector.row.status_detail }}</dd>
     <dt>Next</dt>
-    <dd>Next: {{ inspector.row.status_next }}</dd>
+    <dd>{{ inspector.row.status_next }}</dd>
     <dt>Queue Count</dt>
     <dd>{{ inspector.row.queue_display }}</dd>
     {% if inspector.drain_started_at %}
     <dt>Drain</dt>
     <dd>Drain in progress since {{ inspector.drain_started_at }}</dd>
     {% endif %}
-    <dt>Selection</dt>
-    <dd>{% if inspector.row.docker_state not in ("missing", "duplicate") %}<label class="select-box">Managed by RUN <input type="checkbox" name="selected" value="on"{% if inspector.row.selected %} checked{% endif %} hx-post="/workers/{{ inspector_name }}/selection?inspector={{ inspector_name }}" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML" title="Selection: RUN manages selected Workers"{% if read_only %} disabled{% endif %}></label>{% else %}<span class="muted">{% if inspector.row.selected %}Selected{% else %}Not selected{% endif %}</span>{% endif %}</dd>
-    <dt>Priority</dt>
-    <dd>{% if inspector.row.docker_state not in ("missing", "duplicate") %}<label class="prio">Priority <input type="number" name="priority" min="0" max="100" value="{{ inspector.row.priority }}" hx-post="/workers/{{ inspector_name }}/priority?inspector={{ inspector_name }}" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML" title="Priority 0–100; higher wins a slot first"{% if read_only %} disabled{% endif %}></label>{% else %}<span class="muted">{{ inspector.row.priority }}</span>{% endif %}</dd>
   </dl>
+  {% set manageable = inspector.row.docker_state not in ("missing", "duplicate") %}
+  {% if manageable or inspector.row.docker_state == "missing" or inspector.row.backoff_until %}
   <div class="c-settings">
+    {% if manageable %}
+    <label class="select-box">Managed by RUN <input type="checkbox" name="selected" value="on"{% if inspector.row.selected %} checked{% endif %} hx-post="/workers/{{ inspector_name }}/selection?inspector={{ inspector_name }}" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML" title="Selection: RUN manages selected Workers"{% if read_only %} disabled{% endif %}></label>
+    <label class="prio">Priority <input type="number" name="priority" min="0" max="100" value="{{ inspector.row.priority }}" hx-post="/workers/{{ inspector_name }}/priority?inspector={{ inspector_name }}" hx-trigger="change" hx-target="#workers" hx-swap="outerHTML" title="Priority 0–100; higher wins a slot first"{% if read_only %} disabled{% endif %}></label>
+    {% endif %}
     {% if inspector.row.docker_state == "missing" %}<button type="button" class="btn-small btn-ghost" hx-post="/workers/{{ inspector_name }}/forget?inspector={{ inspector_name }}" hx-target="#workers" hx-swap="outerHTML"{% if read_only %} disabled{% endif %}>Forget</button>{% endif %}
     {% if inspector.row.backoff_until %}<button type="button" class="btn-small btn-ghost" hx-post="/workers/{{ inspector_name }}/backoff/clear?inspector={{ inspector_name }}" hx-target="#workers" hx-swap="outerHTML"{% if read_only %} disabled{% endif %}>Clear backoff</button>{% endif %}
   </div>
+  {% endif %}
   <h3>Operations on {{ inspector_name }}</h3>
   {% if inspector.operation_groups %}
   <p class="muted small">Showing newest {{ inspector.operation_shown }} of {{ inspector.operation_count }} entries for this Worker.</p>
   <div id="inspector-log-list">
-  {% for group in inspector.operation_groups %}
-  <section class="operation" data-operation-id="{{ group.operation_id }}">
-    <h3>Operation {{ group.operation_id }}</h3>
-    <ul>
-      {% for entry in group.entries %}
-      <li data-source="{{ entry.source }}" data-action="{{ entry.action }}">{{ entry.text }}</li>
-      {% endfor %}
-    </ul>
-  </section>
-  {% endfor %}
+  {{ ops_list(inspector.operation_groups, false) }}
   </div>
   {% if inspector.operation_has_more and inspector.operation_oldest_seq %}
-  <button type="button" hx-get="/operations?worker={{ inspector_name }}&before={{ inspector.operation_oldest_seq }}&limit={{ inspector.operation_limit }}" hx-target="this" hx-swap="outerHTML">Show older history for this Worker</button>
+  <button type="button" class="btn-small btn-ghost" hx-get="/operations?worker={{ inspector_name }}&before={{ inspector.operation_oldest_seq }}&limit={{ inspector.operation_limit }}" hx-target="this" hx-swap="outerHTML">Show older history for this Worker</button>
   {% endif %}
   {% else %}
   <p class="muted">No operations logged yet for this Worker.</p>

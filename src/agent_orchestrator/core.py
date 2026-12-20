@@ -283,6 +283,56 @@ class WorkerRow:
     backoff_error: str = field(default="", compare=False)
     backoff_exit_code: int | None = field(default=None, compare=False)
     incompatible: bool = field(default=False, compare=False)
+    status_tone: Literal["ok", "wait", "warn", "error", "muted"] = field(
+        default="muted", compare=False
+    )
+
+
+StatusTone = Literal["ok", "wait", "warn", "error", "muted"]
+
+_WAIT_HEADLINES = frozenset(
+    {
+        "Draining",
+        "Draining (limit)",
+        "Preemption",
+        "Waiting for Drain",
+        "Waiting for Preemption",
+        "Waiting for a slot",
+        "Starting",
+    }
+)
+_WARN_HEADLINES = frozenset({"Hold", "Gate unknown", "Missing"})
+_ERROR_HEADLINES = frozenset(
+    {"Needs attention", "Backoff", "Backoff (incompatible)"}
+)
+
+
+def _status_tone(
+    *,
+    headline: str,
+    docker_state: str,
+    selected: bool,
+    queue_known: bool,
+    observing: bool,
+) -> StatusTone:
+    """Classify a Worker row's presentation tone from its status."""
+    if docker_state == "duplicate" or headline in _ERROR_HEADLINES:
+        return "error"
+    if docker_state == "missing" or headline in _WARN_HEADLINES:
+        return "warn"
+    if headline in _WAIT_HEADLINES:
+        return "wait"
+    if not selected:
+        return "muted"
+    if headline == "No Uncovered Demand":
+        return "muted"
+    if observing:
+        return "muted"
+    if docker_state == "stopped" and not queue_known:
+        return "error"
+    if docker_state == "running":
+        return "ok"
+    return "muted"
 
 
 class OrchestratorCore:
@@ -5333,6 +5383,7 @@ class OrchestratorCore:
                     queue_unknown_reason=reason,
                     queue_display=f"unknown ({reason})",
                     intake="unknown",
+                    status_tone="error",
                 )
                 unmanageable_rows.append(row)
                 continue
@@ -5400,6 +5451,17 @@ class OrchestratorCore:
                 backoff_error=settings.backoff_error,
                 backoff_exit_code=settings.backoff_exit_code,
                 incompatible=settings.incompatible,
+                status_tone=_status_tone(
+                    headline=headline,
+                    docker_state=matches[0].docker_state,
+                    selected=settings.selected,
+                    queue_known=queue_count is not None,
+                    observing=(
+                        not self._store.is_run_enabled()
+                        or self._store.read_only
+                        or self._first_cycle_view
+                    ),
+                ),
             )
             if settings.selected:
                 selected_rows.append(row)
@@ -5433,6 +5495,7 @@ class OrchestratorCore:
                     queue_unknown_reason=reason,
                     queue_display=f"unknown ({reason})",
                     intake="unknown",
+                    status_tone="warn",
                 )
             )
         selected_rows.sort(
