@@ -6,18 +6,13 @@ services:
     restart: unless-stopped
     group_add:
       - "${DOCKER_GID:-116}"
-    network_mode: host
+    ports:
+      - "127.0.0.1:${AGENT_ORCHESTRATOR_PORT:-18000}:8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - orchestrator-data:/data
     env_file:
       - .env
-    command:
-      - agent-orchestrator
-      - --host
-      - "${AGENT_ORCHESTRATOR_HOST:-127.0.0.1}"
-      - --port
-      - "${AGENT_ORCHESTRATOR_PORT:-18000}"
 
 volumes:
   orchestrator-data:
