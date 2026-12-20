@@ -12,6 +12,30 @@
     {% block content %}{% endblock %}
   </main>
   <script>
+    // Preserve the open/collapsed state of every <details id> across HTMX swaps.
+    // A full page load starts from the server's default markup.
+    (function () {
+      var saved = null;
+      document.body.addEventListener("htmx:beforeSwap", function () {
+        saved = {};
+        document.querySelectorAll("details[id]").forEach(function (d) {
+          saved[d.id] = d.open;
+        });
+      });
+      document.body.addEventListener("htmx:afterSwap", function () {
+        if (!saved) {
+          return;
+        }
+        var state = saved;
+        saved = null;
+        Object.keys(state).forEach(function (id) {
+          var d = document.getElementById(id);
+          if (d && d.tagName === "DETAILS") {
+            d.open = state[id];
+          }
+        });
+      });
+    })();
     // Variant D row activation: clicking a Worker row opens its inspector.
     // Inline edits and Worker actions never open the inspector.
     document.addEventListener("click", function (e) {
