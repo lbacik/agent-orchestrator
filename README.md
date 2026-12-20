@@ -87,7 +87,7 @@ docker run --rm \
 
 or with the project Compose file. Create `.env` from `.env.example` if it does
 not already exist, then set `DOCKER_GID` to the host's Docker group id and
-adjust the listen address and port if needed:
+adjust the loopback port if needed:
 
 ```sh
 docker --context rpi5 compose up -d --build
@@ -171,21 +171,37 @@ docker run --rm \
 ```
 
 The root `compose.yaml` uses the same group id through `DOCKER_GID`, mounts the
-Docker socket and state volume, and uses host networking. With host networking
-there is no port mapping: the Orchestrator listens directly on the host address
-and port set by `AGENT_ORCHESTRATOR_HOST` and `AGENT_ORCHESTRATOR_PORT`. The
-address must exist on the host. Binding to `10.0.1.11` makes the panel
-reachable on that network interface; the panel has no authentication, so use
-`127.0.0.1` with an SSH tunnel or an authenticated reverse proxy unless network
-access is otherwise protected.
+Docker socket and state volume, and uses the default Compose bridge network.
+The image listens on port 8000 inside the container. Compose publishes it on
+the host's loopback at `127.0.0.1:18000` by default. Change the published port
+with `AGENT_ORCHESTRATOR_PORT`. The former `AGENT_ORCHESTRATOR_HOST` setting can
+be removed from existing `.env` files.
 
-Remote access: never expose the panel unauthenticated. Reach a loopback-only
-publish through an SSH tunnel:
+### Remote access
+
+For a default Compose deployment, reach the panel through an SSH tunnel:
 
 ```sh
-ssh -L 8000:localhost:8000 user@orchestrator-host
+ssh -L 8000:localhost:18000 user@orchestrator-host
 ```
 
-or put an authenticating reverse proxy (for example Caddy with `basic_auth`,
-or your tailnet) in front of the container and keep the `-p 127.0.0.1:...`
-publish.
+For nginx-proxy with acme-companion on the same Docker host, enable the optional
+`compose.proxy.yaml` overlay in `.env`:
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.proxy.yaml
+PROXY_NETWORK=main
+VIRTUAL_HOST=orchestrator.example.com
+LETSENCRYPT_HOST=orchestrator.example.com
+```
+
+Set `PROXY_NETWORK` to the reverse proxy's existing external Docker network
+and `VIRTUAL_HOST` to the panel's DNS name. Set `LETSENCRYPT_HOST` to the same
+name to request a TLS certificate, or leave it empty to skip certificate
+issuance. Run `docker compose up -d` to recreate the container on the shared
+network. The proxy uses `VIRTUAL_PORT=8000`, and the local loopback port stays
+available for SSH access.
+
+The panel has no built-in authentication. Restrict its availability to a
+trusted network or configure an authenticating reverse proxy before enabling
+external access.

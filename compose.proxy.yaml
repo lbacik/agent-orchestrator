@@ -1,0 +1,14 @@
+# Optional nginx-proxy + acme-companion integration.
+# Enable with COMPOSE_FILE=compose.yaml:compose.proxy.yaml in .env.
+services:
+  orchestrator:
+    environment:
+      VIRTUAL_HOST: "${VIRTUAL_HOST:?set VIRTUAL_HOST to the Orchestrator's host name}"
+      VIRTUAL_PORT: "8000"
+      LETSENCRYPT_HOST: "${LETSENCRYPT_HOST:-}"
+    networks: [default, proxy]
+
+networks:
+  proxy:
+    external: true
+    name: "${PROXY_NETWORK:?set PROXY_NETWORK to the reverse proxy's Docker network}"
