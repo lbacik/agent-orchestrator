@@ -141,7 +141,7 @@ def _seed_many_operations(core: OrchestratorCore, total: int = 5724) -> None:
 def test_default_workers_response_stays_small_with_large_history() -> None:
     """A 5,700-entry history keeps the default panel under 100 KiB."""
     host = FakeHost([running("w0"), running("w1"), running("w2")])
-    core = OrchestratorCore(host, StateStore(None))
+    core = OrchestratorCore(host, StateStore(None, clock=utc))
     core.cycle()
     _seed_many_operations(core)
     assert core.operation_count() >= 5700
@@ -158,7 +158,7 @@ def test_default_workers_response_stays_small_with_large_history() -> None:
 def test_history_pages_and_full_export_with_large_history() -> None:
     """Older history pages load on demand and export keeps all entries."""
     host = FakeHost([running("w0"), running("w1"), running("w2")])
-    core = OrchestratorCore(host, StateStore(None))
+    core = OrchestratorCore(host, StateStore(None, clock=utc))
     core.cycle()
     _seed_many_operations(core)
     total = core.operation_count()
