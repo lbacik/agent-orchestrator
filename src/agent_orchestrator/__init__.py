@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 from pathlib import Path
 
 import uvicorn
@@ -30,13 +31,16 @@ def main() -> None:
     from agent_orchestrator.app import create_app, create_real_core
     from agent_orchestrator.settings import InvalidIntervalError, load_polling_intervals
 
+    from agent_orchestrator.auth import InvalidAuthConfigError, load_auth_config
+
     try:
         intervals = load_polling_intervals()
-    except InvalidIntervalError as exc:
+        auth = load_auth_config(os.environ)
+    except (InvalidIntervalError, InvalidAuthConfigError) as exc:
         parser.error(str(exc))
 
     core = create_real_core(
         state_dir=Path(args.state_dir), docker=args.docker, intervals=intervals
     )
-    app = create_app(core, intervals=intervals)
+    app = create_app(core, intervals=intervals, auth=auth)
     uvicorn.run(app, host=args.host, port=args.port)

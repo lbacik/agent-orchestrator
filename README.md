@@ -202,6 +202,44 @@ issuance. Run `docker compose up -d` to recreate the container on the shared
 network. The proxy uses `VIRTUAL_PORT=8000`, and the local loopback port stays
 available for SSH access.
 
-The panel has no built-in authentication. Restrict its availability to a
-trusted network or configure an authenticating reverse proxy before enabling
-external access.
+### Operator authentication
+
+Built-in authentication is off by default. Enable it before exposing the panel
+through a reverse proxy. When enabled, every route (panel, HTMX fragments,
+Operation log export, state-changing actions) requires a signed-in operator,
+except `/login` and `/static/`.
+
+1. Generate a password hash (the password is prompted for, never stored):
+
+   ```sh
+   uv run python -m agent_orchestrator.auth
+   # or: docker compose run --rm --no-deps --entrypoint python orchestrator -m agent_orchestrator.auth
+   ```
+
+2. Put the printed line and the other settings in `.env`:
+
+   ```dotenv
+   AGENT_ORCHESTRATOR_AUTH_ENABLED=true
+   AGENT_ORCHESTRATOR_AUTH_USERNAME=operator
+   AGENT_ORCHESTRATOR_AUTH_PASSWORD_HASH=pbkdf2_sha256:600000:<salt>:<hash>
+   # Optional session lifetime in hours (default 12).
+   AGENT_ORCHESTRATOR_AUTH_SESSION_HOURS=12
+   ```
+
+3. Recreate the container (`docker compose up -d`). Invalid settings stop
+   startup with a message naming the setting.
+
+To rotate the password, generate a new hash, update `.env` and recreate the
+container. Sessions are held in server memory, so restarting also signs every
+operator out; "Sign out" in the panel revokes the current session at once.
+
+The session cookie is `HttpOnly` and `SameSite=Strict`, and is marked `Secure`
+when the request arrived over HTTPS (the `X-Forwarded-Proto: https` header that
+nginx-proxy sends) so sign-in also works over plain `http://127.0.0.1:18000`.
+Repeated failed sign-ins from one client address are throttled. The existing
+state-changing protections (POST, `HX-Request` header and matching `Origin`)
+still apply to signed-in operators. The proxy must pass the `Host` header
+through (nginx-proxy does).
+
+With authentication disabled the panel is open: restrict it to a trusted
+network or use an SSH tunnel.

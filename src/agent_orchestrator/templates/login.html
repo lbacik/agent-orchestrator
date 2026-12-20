@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Agent Orchestrator</h1>
+<form method="post" action="/login" class="login">
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <label>Username <input name="username" autocomplete="username" required autofocus></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <button type="submit">Sign in</button>
+</form>
+{% endblock %}
