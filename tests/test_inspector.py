@@ -60,7 +60,7 @@ def test_opening_inspector_shows_headline_why_next_queue_selection_priority() ->
     # Headline, Why and Next for a new Worker.
     assert "New Worker" in html
     assert "New Workers start unselected with Priority 50." in html
-    assert "Next:" in html
+    assert "<dt>Next</dt>" in html
     # Queue Count, Selection and Priority are shown.
     assert "Queue Count" in html
     assert "Selection" in html
@@ -95,7 +95,8 @@ def test_while_inspector_open_status_column_shows_only_headline() -> None:
 
     opened = client.get("/workers/alpha").text
     # The table stays compact: only the inspector keeps Why/Next.
-    assert opened.count("Next:") == 1
+    assert opened.count("Next:") == 0
+    assert opened.count("<dt>Next</dt>") == 1
     assert "New Worker" in opened
 
 

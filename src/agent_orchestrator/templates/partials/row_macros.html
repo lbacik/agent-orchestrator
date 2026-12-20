@@ -1,0 +1,10 @@
+{% macro container_badges(row) %}
+{%- if row.docker_state == "running" -%}
+{%- if row.status_headline == "Needs attention" -%}<span class="badge tone-error">running · needs attention</span>
+{%- elif row.intake == "closed" -%}<span class="badge tone-warn">running · Intake closed</span>
+{%- elif row.intake == "open" -%}<span class="badge tone-ok">running · open</span>
+{%- else -%}<span class="badge tone-ok">running · active</span>{%- endif -%}
+{%- elif row.docker_state == "stopped" -%}<span class="badge tone-muted">stopped</span>{% if row.intake == "closed" %} <span class="badge tone-warn">Intake closed</span>{% endif %}
+{%- elif row.docker_state == "missing" -%}<span class="badge tone-muted">missing</span>
+{%- else -%}<span class="badge tone-error">duplicate</span>{%- endif -%}
+{% endmacro %}

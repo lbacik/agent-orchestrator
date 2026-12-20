@@ -16,7 +16,16 @@
     // A full page load starts from the server's default markup.
     (function () {
       var saved = null;
-      document.body.addEventListener("htmx:beforeSwap", function () {
+      document.body.addEventListener("htmx:beforeSwap", function (evt) {
+        // A periodic poll must not clobber an inline edit in progress.
+        var cfg = evt.detail && evt.detail.requestConfig;
+        var src = cfg && cfg.elt;
+        var active = document.activeElement;
+        if (src && src.id === "workers" && active && active.tagName === "INPUT" &&
+            src.contains(active) && active.type !== "checkbox") {
+          evt.detail.shouldSwap = false;
+          return;
+        }
         saved = {};
         document.querySelectorAll("details[id]").forEach(function (d) {
           saved[d.id] = d.open;

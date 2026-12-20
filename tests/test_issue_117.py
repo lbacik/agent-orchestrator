@@ -303,7 +303,8 @@ def test_unknown_queue_count_keeps_reason() -> None:
 
     assert "unknown" in html
     assert "(stale)" in html or "stale" in html
-    assert "queue-unknown" in html
+    # alpha/beta are unselected, so unknown stays muted, not error red.
+    assert "queue-unknown" not in html
 
 
 def test_lower_bound_indication_is_preserved() -> None:
@@ -383,7 +384,7 @@ def test_row_click_opens_inspector_alongside_table() -> None:
     opened = client.get("/workers/alpha").text
     assert 'id="inspector"' in opened
     assert '<div class="d-layout has-inspector">' in opened
-    assert 'class="is-picked"' in opened
+    assert "is-picked" in opened
 
 
 def test_inspector_has_explicit_keyboard_close() -> None:
@@ -393,7 +394,7 @@ def test_inspector_has_explicit_keyboard_close() -> None:
     html = client.get("/workers/alpha").text
 
     assert 'aria-label="Close inspector"' in html
-    assert ">Close" in html
+    assert ">✕</button>" in html
     assert 'hx-get="/workers"' in html
 
 
@@ -420,7 +421,8 @@ def test_open_table_hides_detail_and_inspector_shows_it() -> None:
     assert closed.count("Next:") >= 2
 
     opened = client.get("/workers/alpha").text
-    assert opened.count("Next:") == 1
+    assert opened.count("Next:") == 0
+    assert opened.count("<dt>Next</dt>") == 1
     assert "Why" in opened
     assert "Queue Count" in opened
     assert "Selection" in opened

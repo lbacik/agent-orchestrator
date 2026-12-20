@@ -192,6 +192,30 @@ def _parse_moment(raw: str) -> datetime | None:
     return moment
 
 
+_OUTCOME_TONES: dict[str, str] = {
+    **dict.fromkeys(
+        (
+            "applied",
+            "started",
+            "stopped",
+            "resumed",
+            "counted",
+            "cleared",
+            "forgotten",
+        ),
+        "ok",
+    ),
+    **dict.fromkeys(("draining", "cancelled", "superseded"), "wait"),
+    **dict.fromkeys(("skipped", "no-action", "unsupported"), "warn"),
+    "failed": "error",
+}
+
+
+def _outcome_tone(outcome: str) -> str:
+    """Return the presentation tone of an Operation outcome."""
+    return _OUTCOME_TONES.get(outcome, "muted")
+
+
 def create_app(
     core: OrchestratorCore | None = None, intervals: PollingIntervals | None = None
 ) -> FastAPI:
@@ -252,7 +276,10 @@ def create_app(
 
     def _render_entry(entry: OperationEntry) -> dict[str, object]:
         """Return the template view for one Operation log entry."""
+        text = reconciled.operation_text(entry)
         return {
+            "time_short": entry.recorded_at.strftime("%H:%M:%S"),
+            "tone": _outcome_tone(entry.outcome),
             "seq": entry.seq,
             "recorded_at": entry.recorded_at.isoformat(),
             "operation_id": entry.operation_id,
@@ -261,7 +288,7 @@ def create_app(
             "action": entry.action,
             "reason": dict(entry.reason),
             "outcome": entry.outcome,
-            "text": reconciled.operation_text(entry),
+            "text": text,
         }
 
     def _parse_history_limit(raw: str | None, default: int) -> int:

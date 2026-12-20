@@ -186,7 +186,7 @@ def test_log_is_rendered_folded_grouped_with_text_from_structured_fields() -> No
         assert text in html
     # Grouping: entries sharing one operation id render under one header.
     first_group_id = core.operation_groups()[0].operation_id
-    assert html.count(f"Operation {first_group_id}") == 1
+    assert html.count(f'data-operation-id="{first_group_id}"') == 1
 
 
 def test_entries_older_than_30_days_are_pruned() -> None:

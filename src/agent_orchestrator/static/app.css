@@ -59,34 +59,30 @@ main {
   min-width: 0;
 }
 
-#workers .banner {
-  color: #7a4a00;
-  background: #fff4d6;
-  border: 1px solid #e6c46a;
-  border-radius: 4px;
-  padding: 0.4rem 0.6rem;
+.banner {
+  padding: 0.6rem 1rem;
+  border-radius: 6px;
   margin-bottom: 0.75rem;
+  border: 1px solid;
+  color: var(--text);
 }
 
-#workers .warning {
-  color: #7a4a00;
-  background: #fff8e1;
-  border: 1px solid #e6c46a;
-  border-radius: 4px;
-  padding: 0.4rem 0.6rem;
-  margin-bottom: 0.75rem;
+.banner.tone-info {
+  background: var(--info-bg);
+  border-color: var(--info);
 }
 
-#workers .error {
-  color: #9c1c1c;
-  background: #fdecec;
-  border: 1px solid #f3b8b8;
-  border-radius: 4px;
-  padding: 0.4rem 0.6rem;
-  margin-bottom: 0.75rem;
+.banner.tone-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn);
 }
 
-#workers p {
+.banner.tone-error {
+  background: var(--error-bg);
+  border-color: var(--error);
+}
+
+#workers p:not(.banner) {
   color: var(--muted);
 }
 
@@ -181,10 +177,19 @@ main {
   }
 }
 
-.workers-panel h2,
-.c-inspector h2 {
+.workers-panel h2 {
   font-size: 1.05rem;
   margin: 0 0 0.75rem;
+}
+
+.c-inspector h2 {
+  font-size: 1.3rem;
+  margin: 0;
+}
+
+.c-inspector h3 {
+  font-size: 0.95rem;
+  margin: 1rem 0 0.5rem;
 }
 
 .table-scroll {
@@ -197,7 +202,7 @@ main {
   width: 100%;
   min-width: 44rem;
   border-collapse: collapse;
-  margin-top: 0.5rem;
+  margin-top: 0;
 }
 
 #workers .a-workers th,
@@ -253,9 +258,48 @@ main {
   font-weight: 600;
 }
 
+.tone-ok-text { color: var(--ok); }
+.tone-wait-text { color: var(--wait); }
+.tone-warn-text { color: var(--warn); }
+.tone-error-text { color: var(--error); }
+.tone-muted-text { color: var(--muted); }
+
+#workers .a-workers tr.tone-row-error td:first-child {
+  box-shadow: inset 3px 0 var(--error);
+}
+
+#workers .a-workers tr.tone-row-wait td:first-child {
+  box-shadow: inset 3px 0 #e0a100;
+}
+
+#workers .a-workers tr.tone-row-warn td:first-child {
+  box-shadow: inset 3px 0 var(--warn);
+}
+
+.a-controls .refresh {
+  margin-left: auto;
+}
+
+.mono {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.78rem;
+}
+
+.src {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0 0.35rem;
+  border-radius: 3px;
+}
+
+.src-run { background: var(--info-bg); color: var(--info); }
+.src-operator { background: #efe6fb; color: #6b3fb3; }
+.src-observed { background: var(--muted-bg); color: var(--muted); }
+
 .badge {
   display: inline-block;
-  border: 1px solid var(--border);
+  border: none;
   border-radius: 999px;
   padding: 0.05rem 0.5rem;
   font-size: 0.75rem;
@@ -314,13 +358,25 @@ main {
 .row-open {
   color: inherit;
   font-weight: 700;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.row-open:hover,
+.row-open:focus-visible {
+  color: var(--accent);
   text-decoration: underline;
-  text-decoration-thickness: from-font;
   text-underline-offset: 2px;
 }
 
-.row-open:hover {
-  color: var(--accent);
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+summary:focus-visible,
+.d-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 button {
@@ -383,17 +439,17 @@ input:disabled {
 }
 
 .c-big {
-  font-size: 1.05rem;
+  font-size: 1.25rem;
   font-weight: 600;
-  margin: 0.5rem 0;
+  margin: 0.5rem 0 0.75rem;
   overflow-wrap: anywhere;
 }
 
 .c-facts {
   display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 0.3rem 0.8rem;
-  margin: 0.5rem 0;
+  grid-template-columns: 7rem 1fr;
+  gap: 0.35rem 1rem;
+  margin: 0 0 1rem;
 }
 
 .c-facts dt {
@@ -407,11 +463,13 @@ input:disabled {
 }
 
 .c-settings {
+  padding: 0.6rem 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
   display: flex;
-  gap: 0.8rem;
+  gap: 1.5rem;
   align-items: center;
   flex-wrap: wrap;
-  margin: 0.5rem 0;
 }
 
 .d-close {
@@ -428,25 +486,23 @@ input:disabled {
 button.d-close {
   color: var(--muted);
   background: none;
-  border: 1px solid var(--border);
-  border-radius: 4px;
+  border: none;
 }
 
-.c-ops,
-#operation-log-list ul,
-#inspector-log-list ul {
-  list-style: disc;
-  padding-left: 1.2rem;
-  margin: 0.4rem 0;
+.c-ops {
+  list-style: none;
+  padding: 0;
+  margin: 0;
 }
 
-.operation {
-  margin-bottom: 0.8rem;
+.c-ops > li {
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 
-.operation h3 {
-  font-size: 0.95rem;
-  margin: 0.4rem 0 0.2rem;
+.op-entry + .op-entry {
+  margin-top: 0.15rem;
 }
 
 /* --- Operation log panel --- */
@@ -456,4 +512,24 @@ button.d-close {
 
 .c-log .muted.small a {
   color: var(--accent);
+}
+
+@media (max-width: 40rem) {
+  main {
+    padding: 1rem 0.5rem 3rem;
+  }
+  .a-controls {
+    gap: 0.75rem 1rem;
+  }
+  .c-facts {
+    grid-template-columns: 1fr;
+    gap: 0.1rem 0;
+  }
+  .c-facts dd {
+    margin-bottom: 0.4rem;
+  }
+}
+
+.c-log {
+  overflow-wrap: anywhere;
 }
