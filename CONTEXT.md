@@ -83,3 +83,7 @@ _Avoid_: job, task (tracker work done by a Worker)
 **Operation log**:
 The persisted record of Operations, of RUN's skip decisions, of the operator's changes, and of changes observed on the host that RUN did not make.
 _Avoid_: audit log, event log, history
+
+**Operator session**:
+A server-side, in-memory login of the single operator, identified by a random token in an HttpOnly cookie; it ends on sign-out, idle timeout or Orchestrator restart. Exists only when authentication is enabled.
+_Avoid_: user session, JWT
