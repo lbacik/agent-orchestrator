@@ -9,6 +9,9 @@
 </head>
 <body>
   <main>
+    {% if auth_enabled and not login_page %}
+    <form method="post" action="/logout" class="logout"><button type="submit">Sign out</button></form>
+    {% endif %}
     {% block content %}{% endblock %}
   </main>
   <script>

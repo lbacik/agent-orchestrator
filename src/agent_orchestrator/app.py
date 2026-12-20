@@ -3,7 +3,7 @@
 import asyncio
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
@@ -11,7 +11,13 @@ from urllib.parse import parse_qsl, urlparse
 from datetime import datetime
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from agent_orchestrator.auth import (
+    SESSION_COOKIE,
+    AuthConfig,
+    SessionStore,
+    load_auth_config,
+)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -216,8 +222,96 @@ def _outcome_tone(outcome: str) -> str:
     return _OUTCOME_TONES.get(outcome, "muted")
 
 
+def _is_https(request: Request) -> bool:
+    """True when the client reached us over HTTPS, directly or via a proxy."""
+    forwarded = request.headers.get("x-forwarded-proto", "")
+    proto = forwarded.split(",")[0].strip().lower()
+    return (proto or request.url.scheme) == "https"
+
+
+def _install_auth(app: FastAPI, templates: Jinja2Templates, sessions: SessionStore) -> None:
+    """Require a signed-in operator for every route except login and assets."""
+
+    def login_form(request: Request, error: str | None, status: int) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {"error": error, "login_page": True},
+            status_code=status,
+        )
+
+    def cross_origin(request: Request) -> bool:
+        origin = request.headers.get("origin")
+        return origin is not None and not _origin_matches_host(origin, request)
+
+    @app.middleware("http")
+    async def require_operator(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        path = request.url.path
+        if path in ("/login", "/logout") or path.startswith("/static/"):
+            return await call_next(request)
+        if sessions.valid(request.cookies.get(SESSION_COOKIE)):
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        if request.headers.get("hx-request") is not None:
+            return Response(
+                "Sign in required.", status_code=401, headers={"HX-Redirect": "/login"}
+            )
+        if request.method in ("GET", "HEAD") and "text/html" in request.headers.get(
+            "accept", ""
+        ):
+            return RedirectResponse("/login", status_code=303)
+        return Response("Sign in required.", status_code=401)
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request) -> Response:
+        if sessions.valid(request.cookies.get(SESSION_COOKIE)):
+            return RedirectResponse("/", status_code=303)
+        return login_form(request, None, 200)
+
+    @app.post("/login")
+    async def login_submit(request: Request) -> Response:
+        if cross_origin(request):
+            return HTMLResponse(FORBIDDEN_MESSAGE, status_code=403)
+        client = request.client.host if request.client else ""
+        if sessions.throttled(client):
+            return login_form(request, "Too many failed attempts. Try again later.", 429)
+        fields = await _form_fields(request)
+        if not sessions.check_credentials(
+            fields.get("username", ""), fields.get("password", "")
+        ):
+            sessions.record_failure(client)
+            return login_form(request, "Invalid username or password.", 401)
+        sessions.clear_failures(client)
+        sessions.revoke(request.cookies.get(SESSION_COOKIE))
+        response = RedirectResponse("/", status_code=303)
+        response.set_cookie(
+            SESSION_COOKIE,
+            sessions.create(),
+            max_age=int(sessions.session_seconds),
+            httponly=True,
+            samesite="strict",
+            secure=_is_https(request),
+            path="/",
+        )
+        return response
+
+    @app.post("/logout")
+    def logout(request: Request) -> Response:
+        if cross_origin(request):
+            return HTMLResponse(FORBIDDEN_MESSAGE, status_code=403)
+        sessions.revoke(request.cookies.get(SESSION_COOKIE))
+        response = RedirectResponse("/login", status_code=303)
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
+
+
 def create_app(
-    core: OrchestratorCore | None = None, intervals: PollingIntervals | None = None
+    core: OrchestratorCore | None = None,
+    intervals: PollingIntervals | None = None,
+    auth: AuthConfig | None = None,
 ) -> FastAPI:
     """Build the web app around the given core, defaulting to demo data.
 
@@ -260,6 +354,11 @@ def create_app(
     app.state.polling_intervals = polling
     templates = Jinja2Templates(directory=PACKAGE_DIR / "templates")
     app.mount("/static", StaticFiles(directory=PACKAGE_DIR / "static"), name="static")
+    if auth is None:
+        auth = load_auth_config(os.environ)
+    templates.env.globals["auth_enabled"] = auth is not None
+    if auth is not None:
+        _install_auth(app, templates, SessionStore(auth))
 
     def _known_worker_names() -> set[str]:
         """Return the Worker names in the current Inventory view."""
